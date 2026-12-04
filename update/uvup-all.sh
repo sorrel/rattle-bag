@@ -17,7 +17,7 @@ if [[ "${1:-}" == "--status" ]]; then
     shift
 fi
 
-root="${1:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}"
+root="${1:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)}"
 
 projects=()
 while IFS= read -r project; do
@@ -98,7 +98,7 @@ if (( status_only )); then
 
     printf '\n'
     if (( attention )); then
-        printf '%sSome projects need attention:%s run ./uvup-all.sh, then commit and push uv.lock.\n' "$Y" "$X"
+        printf '%sSome projects need attention:%s run uvup-all.sh, then commit and push uv.lock.\n' "$Y" "$X"
         exit 1
     fi
     printf '%sAll %d projects are up to date, in sync and committed.%s\n' "$G" "${#projects[@]}" "$X"
@@ -120,4 +120,4 @@ if (( ${#failed[@]} )); then
     exit 1
 fi
 
-printf '\n%sAll projects upgraded.%s Check with: ./uvup-all.sh --status\n' "$G" "$X"
+printf '\n%sAll projects upgraded.%s Check with: uvup-all.sh --status\n' "$G" "$X"
