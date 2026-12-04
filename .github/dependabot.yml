@@ -1,0 +1,17 @@
+# Keeps GitHub Actions current with one grouped weekly PR. The scripts here
+# have no package dependencies; add an ecosystem if one ever does.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "Europe/London"
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
