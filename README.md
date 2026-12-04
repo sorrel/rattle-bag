@@ -5,17 +5,30 @@ their own, too useful to lose.
 
 ## Scripts
 
+Grouped by what they are for. Each runs on its own; nothing is shared.
+
+### `update/`: keep repositories and environments current
+
 | Script | What it does |
 | --- | --- |
-| [`uvup-all.sh`](uvup-all.sh) | Upgrades every [uv](https://docs.astral.sh/uv/) project beside this repo (`uv lock --upgrade` then `uv sync`). With `--status` it changes nothing and reports, per project, whether upgrades are waiting, whether the venv matches the lockfile, and whether `uv.lock` is committed and pushed. |
+| [`git-pull-all.sh`](update/git-pull-all.sh) | Finds every git repository under one or more folders (default: the current one) and fast-forwards it. Anything that would need a merge or rebase, or would touch uncommitted work, is reported and left alone. `--dry-run` shows what would change; `--help` lists the rest. |
+| [`uvup-all.sh`](update/uvup-all.sh) | Upgrades every [uv](https://docs.astral.sh/uv/) project beside this repo (`uv lock --upgrade` then `uv sync`). With `--status` it changes nothing and reports, per project, whether upgrades are waiting, whether the venv matches the lockfile, and whether `uv.lock` is committed and pushed. |
+| [`git-track-remote-branches.sh`](update/git-track-remote-branches.sh) | Inside a repository, creates a local tracking branch for every remote branch that lacks one. |
 
 `uvup-all.sh` looks for projects in the folder that holds `rattle-bag/`, or in
-the folder given as its last argument. A symlink to it from that parent folder
-works as well, as links are followed.
+the folder given as its last argument. Symlinks to it work, as links are
+followed.
+
+### `backup/`: Carbon Copy Cloner task hooks
+
+| Script | What it does |
+| --- | --- |
+| [`ccc-eject-destination.sh`](backup/ccc-eject-destination.sh) | After a backup, waits (`EJECT_DELAY`, default 60 s) and then ejects the destination disk. |
+| [`ccc-eject-source.sh`](backup/ccc-eject-source.sh) | After a backup, ejects the source volume. |
 
 ## Rules for anything added here
 
-- **One file per script, standalone.** No shared libraries, and no
+- **One file per script, standalone,** in a folder named for what it is for. No shared libraries, and no
   dependencies beyond what the script names at the top.
 - **Nothing personal.** No names, email addresses, account IDs, hostnames,
   home-folder paths or secrets. Take them from arguments or the environment.
