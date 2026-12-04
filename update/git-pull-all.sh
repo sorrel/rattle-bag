@@ -229,12 +229,14 @@ explain_fetch_failure() {
 # Does this output suggest the *local* repo is damaged, as opposed to the
 # network or the remote being at fault? Only damaged repos are worth re-cloning.
 looks_corrupt() {
+    # "corrupt" also covers "corrupted" and "index file corrupt"; "bad object"
+    # covers "pack has bad object".
     case "$1" in
         *"object file is empty"*|*"loose object"*|*"bad object"*|*"invalid object"*) return 0 ;;
-        *"corrupt"*|*"corrupted"*|*"broken link"*|*"cannot be read"*)               return 0 ;;
+        *"corrupt"*|*"broken link"*|*"cannot be read"*)                             return 0 ;;
         *"unable to read tree"*|*"unable to read sha1"*|*"missing blob"*)           return 0 ;;
-        *"index file corrupt"*|*"index file smaller than expected"*)                return 0 ;;
-        *"packfile"*"cannot"*|*"pack has bad object"*|*"did not send all necessary objects"*) return 0 ;;
+        *"index file smaller than expected"*)                                       return 0 ;;
+        *"packfile"*"cannot"*|*"did not send all necessary objects"*)               return 0 ;;
         # Note: "not a git repository" from a fetch means the *remote* is gone
         # (a broken local .git is caught earlier), so it isn't listed here — a
         # fresh clone would fail for the same reason.
