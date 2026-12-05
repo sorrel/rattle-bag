@@ -1,50 +1,60 @@
 #!/usr/bin/env bash
-# The npm counterpart of uvup-all.sh: bring every npm project in the git
-# repositories at or below a directory up to its newest minor and patch releases.
-#
-# Usage: ./npmup-all.sh [--status | --pr | --help] [root-dir]
-#        root-dir defaults to the current directory.
-#
-# For each git repository that holds a package.json (node_modules ignored):
-#   1. Skip it if it is on its default branch or has uncommitted work. Work
-#      happens on a staging branch, never on the branch that deploys.
-#   2. Pull, then squash-merge open Dependabot pull requests aimed at the
-#      current branch whose checks have passed (needs the GitHub CLI, gh).
-#   3. In each package folder with a "build" script, build once and keep dist/.
-#   4. Raise every dependency to its newest minor/patch (npm-check-updates
-#      --target minor, so majors stay put), then `npm update` for indirect ones.
-#   5. Rebuild (and run "check" if there is one). If install, build or check
-#      fails, undo it and retry with patch releases only; if that fails too,
-#      undo it and report the package as NEEDS WORK, listing the bumps tried.
-#   6. Compare dist/ with the copy, so any change in output shows.
-# Without --pr, nothing is committed or pushed: review, commit and push yourself.
-#
-#   --status   Change nothing; report, for each package folder, the minor/patch
-#              upgrades and majors waiting, open Dependabot pull requests, and
-#              whether the repository is clean and pushed. Exits 1 if anything
-#              needs doing.
-#
-#   --pr       After upgrading, commit what worked on the staging branch, push
-#              it, and open (or update) a pull request from it to the default
-#              branch, with this run's results as the description. It never
-#              merges: if merging deploys, that stays a person's decision.
-#
-# Needs: git, npm, jq; gh for the Dependabot and --pr steps.
+# npmup-all.sh: the npm counterpart of uvup-all.sh. Brings every npm project in
+# the git repositories at or below a folder up to its newest minor and patch
+# releases, on a staging branch, and shows what changed. Run with --help.
 
 set -uo pipefail
 
-# Help is the comment block at the top of this file, without the "# ".
-usage() { sed -n '2,/^$/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"; }
+# Colour only on a terminal; piped output stays plain.
+if [[ -t 1 ]]; then
+    B=$'\033[1m' D=$'\033[2m' G=$'\033[32m' Y=$'\033[33m' R=$'\033[31m' C=$'\033[36m' X=$'\033[0m'
+else
+    B='' D='' G='' Y='' R='' C='' X=''
+fi
+
+usage() {
+    cat <<EOT
+${B}npmup-all.sh${X}  upgrade npm projects to their newest minor and patch releases
+
+${B}USAGE${X}
+  npmup-all.sh ${C}[option]${X} ${C}[folder]${X}     ${D}folder defaults to the current one${X}
+
+${B}OPTIONS${X}
+  ${C}(none)${X}       upgrade, rebuild and compare; commits nothing
+  ${C}--status${X}     report only: upgrades waiting, majors, Dependabot PRs, git state
+  ${C}--pr${X}         upgrade, then commit, push and open a PR to the default branch
+  ${C}-h, --help${X}   show this help
+
+${B}STEPS${X}  ${D}for each git repository holding a package.json${X}
+  ${G}1 skip${X}      if on the default branch, or with uncommitted work
+  ${G}2 merge${X}     open Dependabot PRs into this branch whose checks passed
+  ${G}3 build${X}     once, keeping dist/ to compare against
+  ${G}4 upgrade${X}   to the newest minor/patch, then npm update for the rest
+  ${G}5 verify${X}    build, plus "npm run check" if there is one
+  ${G}6 compare${X}   dist/ with the earlier build: identical, or what changed
+
+${B}WHEN AN UPGRADE FAILS${X}
+  It is undone and retried with patch releases only. If that fails too, it
+  is undone again and reported as ${Y}NEEDS WORK${X}, listing the bumps tried.
+
+${B}NEVER${X}
+  ${R}✗${X} upgrades a major version         ${D}do those one at a time${X}
+  ${R}✗${X} merges into the default branch   ${D}if that deploys, it stays your call${X}
+  ${R}✗${X} leaves a failed upgrade in place
+
+${B}NEEDS${X}  git, npm, jq ${D}·${X} gh for the Dependabot and --pr steps
+EOT
+}
 
 status_only=0 open_pr=0
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
     --status)  status_only=1; shift ;;
     --pr)      open_pr=1; shift ;;
-    -*)        printf 'Unknown option: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+    -*)        printf '%sUnknown option: %s%s  (see --help)\n' "$R" "$1" "$X" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then
-    printf 'Too many arguments\n\n' >&2; usage >&2; exit 2
+    printf '%sToo many arguments%s  (see --help)\n' "$R" "$X" >&2; exit 2
 fi
 if ! root="$(cd "${1:-.}" 2>/dev/null && pwd)"; then
     printf 'Not a folder: %s\n' "$1" >&2; exit 2
@@ -52,12 +62,6 @@ fi
 have_gh=0
 command -v gh >/dev/null 2>&1 && have_gh=1
 
-# Colour only on a terminal; piped output stays plain.
-if [[ -t 1 ]]; then
-    B=$'\033[1m' D=$'\033[2m' G=$'\033[32m' Y=$'\033[33m' R=$'\033[31m' X=$'\033[0m'
-else
-    B='' D='' G='' Y='' R='' X=''
-fi
 
 # Git repositories at or below root that hold at least one package.json.
 repos=()
