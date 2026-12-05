@@ -13,6 +13,7 @@ Grouped by what they are for. Each runs on its own; nothing is shared.
 | --- | --- |
 | [`git-pull-all.sh`](update/git-pull-all.sh) | Finds every git repository under one or more folders (default: the current one) and fast-forwards it. Anything that would need a merge or rebase, or would touch uncommitted work, is reported and left alone. `--dry-run` shows what would change; `--help` lists the rest. |
 | [`uvup-all.sh`](update/uvup-all.sh) | Upgrades every [uv](https://docs.astral.sh/uv/) project beside this repo (`uv lock --upgrade` then `uv sync`). With `--status` it changes nothing and reports, per project, whether upgrades are waiting, whether the venv matches the lockfile, and whether `uv.lock` is committed and pushed. |
+| [`npmup-all.sh`](update/npmup-all.sh) | The npm counterpart of `uvup-all.sh`, for git repositories with `package.json` files. On a staging branch only (never the default branch), it merges green Dependabot PRs aimed at that branch, raises dependencies to their newest minor/patch release, rebuilds and compares `dist/` with the build from before. A failed upgrade is undone and retried with patch releases only; if that fails too, it is undone and reported as needing work. `--status` changes nothing and reports; `--pr` commits, pushes and opens a PR to the default branch, but never merges. |
 | [`git-track-remote-branches.sh`](update/git-track-remote-branches.sh) | Inside a repository, creates a local tracking branch for every remote branch that lacks one. |
 
 `uvup-all.sh` looks for projects in the folder that holds `rattle-bag/`, or in
@@ -33,7 +34,8 @@ followed.
 - **Nothing personal.** No names, email addresses, account IDs, hostnames,
   home-folder paths or secrets. Take them from arguments or the environment.
 - **Readable output.** Aligned columns, colour only on a terminal, and plain
-  text when piped.
+  text when piped. Exactly one blank line before and after everything a script
+  prints, help and errors included (`echo; trap echo EXIT` near the top).
 - Every shell script must pass ShellCheck, which CI runs on each pull request.
 
 ## Licence

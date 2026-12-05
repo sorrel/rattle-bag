@@ -14,7 +14,7 @@ destination="${2:-}"
 delay="${EJECT_DELAY:-60}"
 
 if [[ -z "$destination" ]]; then
-    echo "Usage: $0 <source> <destination>" >&2
+    printf '\n%s\n\n' "Usage: $0 <source> <destination>" >&2
     exit 1
 fi
 

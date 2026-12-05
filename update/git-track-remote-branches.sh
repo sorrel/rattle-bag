@@ -9,6 +9,10 @@
 
 set -euo pipefail
 
+# A blank line before and after everything the script prints.
+echo
+trap echo EXIT
+
 remote="${1:-origin}"
 
 if ! git rev-parse --git-dir >/dev/null 2>&1; then

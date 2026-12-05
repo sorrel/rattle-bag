@@ -11,6 +11,10 @@
 
 set -uo pipefail
 
+# A blank line before and after everything the script prints.
+echo
+trap echo EXIT
+
 status_only=0
 if [[ "${1:-}" == "--status" ]]; then
     status_only=1
@@ -42,7 +46,7 @@ if (( status_only )); then
         (( ${#name} > width )) && width=${#name}
     done
 
-    printf '\n%s' "$B"
+    printf '%s' "$B"
     printf '%-*s  %-24s  %-14s  %s' "$width" "Project" "Lockfile" "Venv" "Git"
     printf '%s\n' "$X"
 
@@ -107,8 +111,10 @@ fi
 
 # --------------------------------------------------------------- upgrade mode
 failed=()
+sep=''
 for dir in "${projects[@]}"; do
-    printf '\n%s==> %s%s\n' "$B" "$dir" "$X"
+    printf '%s%s==> %s%s\n' "$sep" "$B" "$dir" "$X"
+    sep=$'\n'
     if ! (cd "$dir" && uv lock --upgrade && uv sync); then
         failed+=("$dir")
     fi
