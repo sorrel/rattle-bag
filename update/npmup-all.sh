@@ -46,6 +46,10 @@ ${B}NEEDS${X}  git, npm, jq ${D}·${X} gh for the Dependabot and --pr steps
 EOT
 }
 
+# A blank line before and after everything the script prints.
+echo
+trap echo EXIT
+
 status_only=0 open_pr=0
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
@@ -93,7 +97,7 @@ if (( status_only )); then
         done < <(packages_in "$repo")
     done
 
-    printf '\n%s' "$B"
+    printf '%s' "$B"
     printf '%-*s  %-20s  %-10s  %-12s  %s' "$width" "Project" "Minor/patch" "Majors" "Dependabot" "Git"
     printf '%s\n' "$X"
 
@@ -163,12 +167,14 @@ fi
 work="$(mktemp -d -t npmup)"
 summary=()
 failed=0
+sep=''
 note() { summary+=("$1"); }
 
 for repo in "${repos[@]}"; do
     name="${repo#"$root"/}"
     [[ "$repo" == "$root" ]] && name="$(basename "$root")"
-    printf '\n%s==> %s%s\n' "$B" "$name" "$X"
+    printf '%s%s==> %s%s\n' "$sep" "$B" "$name" "$X"
+    sep=$'\n'
 
     branch="$(git -C "$repo" branch --show-current)"
     default=""
@@ -283,8 +289,10 @@ for repo in "${repos[@]}"; do
         msg="Dependencies: minor and patch upgrades"$'\n\n'
         msg+="$(git -C "$repo" --no-pager diff -U0 -- '*package.json' | grep '^[-+] ' | sed 's/^/    /')"
         git -C "$repo" add -A -- '*package.json' '*package-lock.json'
-        git -C "$repo" commit -q -m "$msg" && git -C "$repo" push -q \
-            || { note "${R}$name: commit or push failed${X}"; failed=1; continue; }
+        if ! { git -C "$repo" commit -q -m "$msg" && git -C "$repo" push -q; }; then
+            note "${R}$name: commit or push failed${X}"; failed=1
+            continue
+        fi
     elif (( merged == 0 )) && [[ "$(git -C "$repo" rev-list --count '@{u}..HEAD')" != 0 ]]; then
         git -C "$repo" push -q
     fi
@@ -310,5 +318,9 @@ done
 printf '\n%sSummary%s\n' "$B" "$X"
 printf '  %s\n' "${summary[@]}"
 printf '\nMajors are never upgraded here: see npmup-all.sh --status.\n'
-printf 'Nothing is committed. Check any dist/ change, then commit and push.\n'
+if (( open_pr )); then
+    printf 'Check any dist/ change in the pull requests before merging them.\n'
+else
+    printf 'Nothing is committed. Check any dist/ change, then commit and push.\n'
+fi
 exit "$failed"
