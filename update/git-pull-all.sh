@@ -10,6 +10,10 @@
 
 set -uo pipefail
 
+# A blank line before and after everything the script prints.
+echo
+trap echo EXIT
+
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
@@ -48,7 +52,9 @@ fi
 
 say()      { (( QUIET )) || printf '%s\n' "$*"; }
 detail()   { (( QUIET )) || printf '    %s%s%s\n' "$DIM" "$*" "$RESET"; }
-heading()  { printf '\n%s%s%s\n' "$BOLD" "$*" "$RESET"; }
+# The first heading follows the blank line printed at start-up, so skip its own.
+HEADING_GAP=''
+heading()  { printf '%s%s%s%s\n' "$HEADING_GAP" "$BOLD" "$*" "$RESET"; HEADING_GAP=$'\n'; }
 fatal()    { printf '%serror:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 2; }
 
 # In quiet mode the per-repo header is withheld until there's something worth

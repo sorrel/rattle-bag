@@ -7,7 +7,7 @@
 set -uo pipefail
 
 if [[ -z "${1:-}" ]]; then
-    echo "Usage: $0 <source> [destination]" >&2
+    printf '\n%s\n\n' "Usage: $0 <source> [destination]" >&2
     exit 1
 fi
 

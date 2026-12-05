@@ -34,7 +34,8 @@ followed.
 - **Nothing personal.** No names, email addresses, account IDs, hostnames,
   home-folder paths or secrets. Take them from arguments or the environment.
 - **Readable output.** Aligned columns, colour only on a terminal, and plain
-  text when piped.
+  text when piped. Exactly one blank line before and after everything a script
+  prints, help and errors included (`echo; trap echo EXIT` near the top).
 - Every shell script must pass ShellCheck, which CI runs on each pull request.
 
 ## Licence
