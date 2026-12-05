@@ -276,7 +276,10 @@ for unit in "${units[@]}"; do
             n=$(grep -c . <<<"$changed")
             note "${G}$(display "$dir"): $n package$([[ $n == 1 ]] || echo s) changed${X}"
             upgraded=$((upgraded + 1))
-            (( ${#members[@]} > 1 )) && changed="$(sed "s|^|$(display "$dir"): |" <<<"$changed")"
+            if (( ${#members[@]} > 1 )); then
+                prefix="$(display "$dir"): "
+                changed="$(while IFS= read -r line; do printf '%s%s\n' "$prefix" "$line"; done <<<"$changed")"
+            fi
             changes+="$changed"$'\n'
         else
             current=$((current + 1))
