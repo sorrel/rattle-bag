@@ -113,7 +113,7 @@ if (( status_only )); then
     printf '%-*s  %-22s  %-12s  %-12s  %s' "$width" "Project" "Lockfile" "Venv" "Dependabot" "Git"
     printf '%s\n' "$X"
 
-    attention=0
+    attention=0 to_pull=0
     for dir in "${projects[@]}"; do
         name="$(display "$dir")"
         repo="$(repo_of "$dir")"
@@ -124,8 +124,18 @@ if (( status_only )); then
             continue
         fi
 
+        # Commits merged on GitHub but not yet pulled: until they are, the
+        # local uv.lock is stale and the Lockfile column would mislead.
+        behind=0
+        if [[ -n "$repo" ]]; then
+            git -C "$dir" fetch -q --prune origin 2>/dev/null
+            behind=$(git -C "$dir" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)
+        fi
+
         # Lockfile: would `uv lock --upgrade` change anything?
-        if dry="$(cd "$dir" && uv lock --upgrade --dry-run 2>&1)"; then
+        if (( behind > 0 )); then
+            lock_c=$Y lock_t="pull first"
+        elif dry="$(cd "$dir" && uv lock --upgrade --dry-run 2>&1)"; then
             n=$(grep -cE '^(Update|Add|Remove) ' <<<"$dry")
             if (( n == 0 )); then
                 lock_c=$G lock_t="up to date"
@@ -175,6 +185,9 @@ if (( status_only )); then
             if (( ahead > 0 )); then
                 git_c=$Y git_t="$ahead commit$([[ $ahead == 1 ]] || echo s) not pushed"
                 attention=1
+            elif (( behind > 0 )); then
+                git_c=$Y git_t="$behind commit$([[ $behind == 1 ]] || echo s) to pull (${branch:-detached})"
+                to_pull=1
             else
                 git_c=$G git_t="clean (${branch:-detached})"
             fi
@@ -188,11 +201,14 @@ if (( status_only )); then
     done
 
     printf '\n'
+    if (( to_pull )); then
+        printf '%sSome projects are behind GitHub:%s git pull in each first, then check again.\n' "$Y" "$X"
+    fi
     if (( attention )); then
         printf '%sSome projects need attention:%s run uvup-all.sh to upgrade and open pull requests;\n' "$Y" "$X"
         printf 'review any Dependabot pull requests on GitHub.\n'
-        exit 1
     fi
+    (( attention || to_pull )) && exit 1
     printf '%sAll %d projects are up to date, in sync, committed, with no Dependabot PRs.%s\n' "$G" "${#projects[@]}" "$X"
     exit 0
 fi
