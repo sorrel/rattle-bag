@@ -47,8 +47,54 @@ EOT
 }
 
 # A blank line before and after everything the script prints.
+# The traps write to fd 3, the real output: Ctrl-C can land while a step's
+# output is redirected to its log.
 echo
-trap echo EXIT
+exec 3>&1
+ticker='' work=''
+stop_ticker() {
+    [[ -z "$ticker" ]] && return
+    kill "$ticker" 2>/dev/null; wait "$ticker" 2>/dev/null; ticker=''
+    printf '\r\033[K' >&3
+}
+trap 'stop_ticker; echo >&3' EXIT
+trap 'stop_ticker; printf "\n%sInterrupted.%s%s\n" "$R" "$X" "${work:+ Logs so far: $work}" >&3; exit 130' INT TERM
+
+# Never let git stop to ask for a password behind a redirected step.
+export GIT_TERMINAL_PROMPT=0
+
+ind='  '
+dur() { (( $1 < 60 )) && printf '%ds' "$1" || printf '%dm %02ds' $(($1 / 60)) $(($1 % 60)); }
+# indir and save are called through step, which shellcheck cannot follow.
+# shellcheck disable=SC2329
+indir() { local d="$1"; shift; (cd "$d" && "$@"); }
+# shellcheck disable=SC2329
+save()  { local f="$1"; shift; "$@" >"$f"; }
+
+# step LABEL LOG CMD...: runs CMD with its output added to LOG and no stdin.
+# On a terminal LABEL shows with a running clock; afterwards a ✓ or ✗ line
+# says how long it took, and on failure where the log is.
+step() {
+    local label="$1" log="$2" start=$SECONDS rc
+    shift 2
+    if [[ -t 1 ]]; then
+        ( trap 'exit 0' TERM
+          while :; do
+              printf '\r%s%s⋯%s %s %s%s%s\033[K' "$ind" "$C" "$X" "$label" "$D" "$(dur $((SECONDS - start)))" "$X"
+              sleep 0.2
+          done ) &
+        ticker=$!
+    fi
+    "$@" >>"$log" 2>&1 </dev/null
+    rc=$?
+    stop_ticker
+    if (( rc == 0 )); then
+        printf '%s%s✓%s %s %s%s%s\n' "$ind" "$G" "$X" "$label" "$D" "$(dur $((SECONDS - start)))" "$X"
+    else
+        printf '%s%s✗ %s%s %s%s, log: %s%s\n' "$ind" "$R" "$label" "$X" "$D" "$(dur $((SECONDS - start)))" "$log" "$X"
+    fi
+    return "$rc"
+}
 
 status_only=0 open_pr=0
 case "${1:-}" in
@@ -82,7 +128,7 @@ packages_in() {
 dependabot_prs() {  # repo branch -> "number<TAB>title" lines
     (( have_gh )) || return 0
     (cd "$1" && gh pr list --base "$2" --author 'app/dependabot' --state open \
-        --json number,title --jq '.[] | "\(.number)\t\(.title)"' 2>/dev/null)
+        --json number,title --jq '.[] | "\(.number)\t\(.title)"')
 }
 
 # ---------------------------------------------------------------- status mode
@@ -104,7 +150,7 @@ if (( status_only )); then
     attention=0
     for repo in "${repos[@]}"; do
         branch="$(git -C "$repo" branch --show-current)"
-        prs=$(dependabot_prs "$repo" "$branch" | grep -c .)
+        prs=$(dependabot_prs "$repo" "$branch" 2>/dev/null | grep -c .)
         while IFS= read -r pkg; do
             name="${pkg#"$root"/}"
 
@@ -164,92 +210,155 @@ if (( status_only )); then
 fi
 
 # --------------------------------------------------------------- upgrade mode
+if (( ${#repos[@]} == 0 )); then
+    printf 'No git repository with a package.json at or below %s\n' "$root"
+    exit 0
+fi
 work="$(mktemp -d -t npmup)"
 summary=()
 failed=0
-sep=''
-note() { summary+=("$1"); }
+note() { summary+=("$1"); printf '%s%s\n' "$ind" "$1"; }
+say()  { printf '%s%s\n' "$ind" "$*"; }
 
+printf '%s%d repositor%s with npm projects under %s%s\n' "$B" "${#repos[@]}" \
+    "$([[ ${#repos[@]} == 1 ]] && echo y || echo ies)" "$root" "$X"
+for repo in "${repos[@]}"; do printf '  %s\n' "${repo#"$root"/}"; done
+printf '%sLogs: %s%s\n' "$D" "$work" "$X"
+
+n=0
 for repo in "${repos[@]}"; do
+    n=$((n + 1))
     name="${repo#"$root"/}"
     [[ "$repo" == "$root" ]] && name="$(basename "$root")"
-    printf '%s%s==> %s%s\n' "$sep" "$B" "$name" "$X"
-    sep=$'\n'
+    rlog="$work/${name//\//-}"
+    ind='  '
+    printf '\n%s==> %s%s  %s[%d of %d]%s\n' "$B" "$name" "$X" "$D" "$n" "${#repos[@]}" "$X"
 
     branch="$(git -C "$repo" branch --show-current)"
     default=""
-    (( have_gh )) && default="$(cd "$repo" && gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null)"
-    [[ -z "$default" ]] && default="$(git -C "$repo" rev-parse --abbrev-ref origin/HEAD 2>/dev/null)" && default="${default#origin/}"
+    (( have_gh )) && default="$(cd "$repo" && gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null </dev/null)"
+    [[ -z "$default" ]] && default="$(git -C "$repo" symbolic-ref -q --short refs/remotes/origin/HEAD)" && default="${default#origin/}"
+    say "On ${B}${branch:-(detached)}${X}; default branch ${default:-unknown}"
     if [[ -z "$branch" || "$branch" == "$default" ]]; then
         note "${Y}$name: skipped, on its default branch ($branch); switch to a staging branch${X}"
         continue
     fi
     if [[ -n "$(git -C "$repo" status --porcelain)" ]]; then
         note "${Y}$name: skipped, uncommitted changes${X}"
+        git -C "$repo" status --short | head -10 | sed "s/^/$ind  /"
         continue
     fi
     upstream=0
     git -C "$repo" rev-parse -q --verify '@{u}' >/dev/null 2>&1 && upstream=1
-    if (( upstream )) && ! git -C "$repo" pull -q --ff-only; then
-        note "${R}$name: skipped, pull failed${X}"; failed=1
-        continue
+    if (( upstream )); then
+        if ! step "Pulling $branch" "$rlog-git.log" git -C "$repo" pull --ff-only; then
+            note "${R}$name: skipped, pull failed${X}"; failed=1
+            continue
+        fi
+    else
+        say "${D}No upstream for $branch: not pulling${X}"
     fi
 
     # Dependabot pull requests into this branch.
     merged=0
-    while IFS=$'\t' read -r num title; do
-        [[ -z "$num" ]] && continue
-        if (cd "$repo" && gh pr checks "$num" >/dev/null 2>&1); then
-            printf 'Merging Dependabot #%s: %s\n' "$num" "$title"
-            (cd "$repo" && gh pr merge "$num" --squash --delete-branch) && merged=$((merged + 1))
+    if (( have_gh )); then
+        prs=""
+        if ! step "Looking for Dependabot pull requests into $branch" "$rlog-gh.log" \
+                save "$rlog-prs" dependabot_prs "$repo" "$branch"; then
+            note "${Y}$name: could not list Dependabot pull requests, see $rlog-gh.log${X}"
+        elif prs="$(cat "$rlog-prs")"; [[ -z "$prs" ]]; then
+            say "${D}None open${X}"
         else
-            note "${Y}$name: Dependabot #$num left open, checks not green: $title${X}"
+            say "$(grep -c . <<<"$prs") open"
         fi
-    done < <(dependabot_prs "$repo" "$branch")
-    (( merged && upstream )) && git -C "$repo" pull -q --ff-only
+        while IFS=$'\t' read -r num title; do
+            [[ -z "$num" ]] && continue
+            if step "#$num checks: $title" "$rlog-gh.log" indir "$repo" gh pr checks "$num"; then
+                if step "Merging #$num into $branch" "$rlog-gh.log" indir "$repo" gh pr merge "$num" --squash --delete-branch; then
+                    merged=$((merged + 1))
+                else
+                    note "${R}$name: Dependabot #$num would not merge: $title${X}"; failed=1
+                fi
+            else
+                note "${Y}$name: Dependabot #$num left open, checks not green: $title${X}"
+            fi
+        done <<<"$prs"
+        (( merged && upstream )) && step "Pulling the merged pull requests" "$rlog-git.log" git -C "$repo" pull --ff-only
+    else
+        say "${D}No gh: not looking for Dependabot pull requests${X}"
+    fi
 
     # Each package folder: baseline build, upgrade, rebuild, compare.
     i=0
     while IFS= read -r pkg; do
         i=$((i + 1))
         pname="${pkg#"$root"/}"
+        ind='  '
+        printf '\n%s%sPackage %s%s\n' "$ind" "$B" "$pname" "$X"
+        ind='    '
         builds=0
         jq -e '.scripts.build' "$pkg/package.json" >/dev/null 2>&1 && builds=1
         log="$work/$i-$(basename "$pkg")"
 
         if (( builds )); then
-            if ! (cd "$pkg" && npm ci --silent && npm run build >"$log-before.log" 2>&1); then
+            if ! step "npm ci (installing the current lock file)" "$log-before.log" indir "$pkg" npm ci \
+               || ! step "Baseline build, to compare against" "$log-before.log" indir "$pkg" npm run build; then
                 note "${R}$pname: baseline build failed, see $log-before.log${X}"; failed=1
                 continue
             fi
-            [[ -d "$pkg/dist" ]] && cp -R "$pkg/dist" "$log-dist"
+            if [[ -d "$pkg/dist" ]]; then
+                cp -R "$pkg/dist" "$log-dist"
+                say "${D}Kept dist/ ($(find "$log-dist" -type f | wc -l | tr -d ' ') files) to compare against${X}"
+            fi
+        else
+            say "${D}No build script: upgrade only${X}"
         fi
 
         # Try minor+patch; if it will not install, build or check, undo it and
         # try patch only; if that fails too, undo it and leave it for a person.
         outcome="" minor_why="" bumps=""
         for target in minor patch; do
-            [[ $target == minor ]] && bumps="$(cd "$pkg" && npx -y npm-check-updates@latest --target "$target" 2>/dev/null \
-                     | grep -- '→' | sed 's/^ *//')"
-            if ! (cd "$pkg" && npx -y npm-check-updates@latest -u --target "$target" --silent \
-                    && npm install --silent && npm update --silent) >"$log-$target-install.log" 2>&1; then
-                why="install failed, see $log-$target-install.log"
+            [[ $target == minor ]] && what="minor and patch releases" || what="patch releases only"
+            if [[ $target == minor ]]; then
+                if step "Looking for newer minor and patch releases" "$log-ncu.log" \
+                        indir "$pkg" npx -y npm-check-updates@latest --target minor; then
+                    bumps="$(grep -- '→' "$log-ncu.log" | sed 's/^ *//')"
+                    if [[ -n "$bumps" ]]; then
+                        say "$(grep -c . <<<"$bumps") to raise in package.json:"
+                        while IFS= read -r b; do say "  $b"; done <<<"$bumps"
+                    else
+                        say "${D}package.json ranges already allow the newest; npm update may still move the lock file${X}"
+                    fi
+                fi
+            else
+                say "${Y}Falling back to $what${X}"
+            fi
+            il="$log-$target-install.log"
+            why=""
+            if ! step "Raising package.json to the newest $what" "$il" \
+                    indir "$pkg" npx -y npm-check-updates@latest -u --target "$target"; then
+                why="npm-check-updates failed, see $il"
+            elif ! step "npm install" "$il" indir "$pkg" npm install; then
+                why="npm install failed, see $il"
+            elif ! step "npm update (within the ranges)" "$il" indir "$pkg" npm update; then
+                why="npm update failed, see $il"
             elif [[ -z "$(git -C "$repo" status --porcelain -- "$pkg")" ]]; then
                 [[ -z "$minor_why" ]] && { outcome="current"; break; }
                 why="no patch releases to fall back on"
             elif (( ! builds )); then
                 outcome="$target"; break
-            elif ! (cd "$pkg" && npm run build) >"$log-$target-build.log" 2>&1; then
+            elif ! step "Building with the upgrades" "$log-$target-build.log" indir "$pkg" npm run build; then
                 why="build failed, see $log-$target-build.log"
             elif jq -e '.scripts.check' "$pkg/package.json" >/dev/null 2>&1 \
-                    && ! (cd "$pkg" && npm run check) >"$log-$target-check.log" 2>&1; then
+                    && ! step "npm run check" "$log-$target-check.log" indir "$pkg" npm run check; then
                 why="npm run check failed, see $log-$target-check.log"
             else
                 outcome="$target"; break
             fi
-            printf '%s%s: %s upgrade: %s; undoing it%s\n' "$Y" "$pname" "$target" "$why" "$X"
-            git -C "$repo" checkout -q -- "$pkg/package.json" "$pkg/package-lock.json" 2>/dev/null
-            (cd "$pkg" && npm ci --silent >/dev/null 2>&1)
+            say "${Y}$target upgrade: $why${X}"
+            step "Undoing it: restoring package.json and the lock file" "$log-undo.log" \
+                git -C "$repo" checkout -- "$pkg/package.json" "$pkg/package-lock.json"
+            step "Undoing it: npm ci" "$log-undo.log" indir "$pkg" npm ci
             [[ $target == patch ]] && break
             minor_why="$why"
         done
@@ -263,7 +372,9 @@ for repo in "${repos[@]}"; do
             failed=1
             continue
         fi
-        git -C "$repo" --no-pager diff -U0 -- "$pkg/package.json" | grep '^[-+] ' || true
+        say "Changes to package.json:"
+        git -C "$repo" --no-pager diff -U0 -- "$pkg/package.json" | grep '^[-+] ' | sed "s/^/$ind  /" \
+            || say "  ${D}none; only the lock file moved${X}"
         label="upgraded"
         [[ $outcome == patch ]] && label="PATCH ONLY (minor failed: $minor_why)"
 
@@ -275,8 +386,10 @@ for repo in "${repos[@]}"; do
             note "${G}$pname: $label, dist/ byte-identical${X}"
         else
             note "${Y}$pname: $label, dist/ CHANGED in $(grep -c . "$log-dist.diff") places, see $log-dist.diff${X}"
+            head -5 "$log-dist.diff" | sed "s|$work/||; s|$root/||; s/^/$ind  /"
         fi
     done < <(packages_in "$repo")
+    ind='  '
     (( merged )) && note "${G}$name: $merged Dependabot pull request$([[ $merged == 1 ]] || echo s) merged into $branch${X}"
 
     # Promote: commit, push, and open or update the pull request to the default branch.
@@ -289,31 +402,33 @@ for repo in "${repos[@]}"; do
         msg="Dependencies: minor and patch upgrades"$'\n\n'
         msg+="$(git -C "$repo" --no-pager diff -U0 -- '*package.json' | grep '^[-+] ' | sed 's/^/    /')"
         git -C "$repo" add -A -- '*package.json' '*package-lock.json'
-        if ! { git -C "$repo" commit -q -m "$msg" && git -C "$repo" push -q; }; then
+        if ! step "Committing" "$rlog-git.log" git -C "$repo" commit -m "$msg" \
+           || ! step "Pushing $branch" "$rlog-git.log" git -C "$repo" push; then
             note "${R}$name: commit or push failed${X}"; failed=1
             continue
         fi
     elif (( merged == 0 )) && [[ "$(git -C "$repo" rev-list --count '@{u}..HEAD')" != 0 ]]; then
-        git -C "$repo" push -q
+        step "Pushing $branch" "$rlog-git.log" git -C "$repo" push
     fi
-    git -C "$repo" fetch -q origin "$default"
+    step "Fetching $default" "$rlog-git.log" git -C "$repo" fetch origin "$default"
     if git -C "$repo" diff --quiet "origin/$default" HEAD; then
         note "${G}$name: $branch already matches $default, no pull request needed${X}"
         continue
     fi
     body="$(printf '%s\n' "${summary[@]}" | grep -F -- "${name}" | sed $'s/\033\\[[0-9;]*m//g; s/^/- /')"
     body+=$'\n\nOpened by npmup-all.sh. Merge after reviewing; merging may deploy.'
-    existing="$(cd "$repo" && gh pr list --base "$default" --head "$branch" --state open --json url --jq '.[0].url')"
+    existing="$(cd "$repo" && gh pr list --base "$default" --head "$branch" --state open --json url --jq '.[0].url' </dev/null)"
     if [[ -n "$existing" ]]; then
-        (cd "$repo" && gh pr comment "$existing" --body "$body" >/dev/null)
+        step "Commenting on $existing" "$rlog-gh.log" indir "$repo" gh pr comment "$existing" --body "$body"
         note "${G}$name: pushed to the open pull request $existing${X}"
-    elif url="$(cd "$repo" && gh pr create --base "$default" --head "$branch" \
-                 --title "Dependencies: minor and patch upgrades" --body "$body")"; then
-        note "${G}$name: pull request opened, $url${X}"
+    elif step "Opening a pull request $branch → $default" "$rlog-pr.log" indir "$repo" gh pr create \
+                 --base "$default" --head "$branch" --title "Dependencies: minor and patch upgrades" --body "$body"; then
+        note "${G}$name: pull request opened, $(grep -o 'https://[^ ]*' "$rlog-pr.log" | tail -1)${X}"
     else
         note "${R}$name: could not open the pull request${X}"; failed=1
     fi
 done
+ind='  '
 
 printf '\n%sSummary%s\n' "$B" "$X"
 printf '  %s\n' "${summary[@]}"
