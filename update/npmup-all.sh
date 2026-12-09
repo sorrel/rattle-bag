@@ -65,7 +65,10 @@ export GIT_TERMINAL_PROMPT=0
 
 ind='  '
 dur() { (( $1 < 60 )) && printf '%ds' "$1" || printf '%dm %02ds' $(($1 / 60)) $(($1 % 60)); }
+# indir and save are called through step, which shellcheck cannot follow.
+# shellcheck disable=SC2329
 indir() { local d="$1"; shift; (cd "$d" && "$@"); }
+# shellcheck disable=SC2329
 save()  { local f="$1"; shift; "$@" >"$f"; }
 
 # step LABEL LOG CMD...: runs CMD with its output added to LOG and no stdin.
@@ -322,7 +325,7 @@ for repo in "${repos[@]}"; do
                     bumps="$(grep -- '→' "$log-ncu.log" | sed 's/^ *//')"
                     if [[ -n "$bumps" ]]; then
                         say "$(grep -c . <<<"$bumps") to raise in package.json:"
-                        sed "s/^/$ind  /" <<<"$bumps"
+                        while IFS= read -r b; do say "  $b"; done <<<"$bumps"
                     else
                         say "${D}package.json ranges already allow the newest; npm update may still move the lock file${X}"
                     fi
