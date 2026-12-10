@@ -71,6 +71,27 @@ indir() { local d="$1"; shift; (cd "$d" && "$@"); }
 # shellcheck disable=SC2329
 save()  { local f="$1"; shift; "$@" >"$f"; }
 
+# unlock_raised REPO PKG: removes from PKG's lock file the entries of every
+# dependency whose range in package.json differs from the committed one. npm
+# cannot always swap a group of packages that pin each other exactly (such as
+# typescript-eslint and @typescript-eslint/*) while the old versions are
+# locked: it stops with ERESOLVE although the new versions fit together.
+# shellcheck disable=SC2329
+unlock_raised() {
+    local repo="$1" pkg="$2" old names
+    old="$(git -C "$repo" show "HEAD:$(git -C "$repo" ls-files --full-name -- "$pkg/package.json")")" || return 1
+    names="$(jq -c --argjson a "$old" '
+        ((.dependencies // {}) + (.devDependencies // {})) as $new
+        | (($a.dependencies // {}) + ($a.devDependencies // {})) as $was
+        | [$new | to_entries[] | select(.value != $was[.key]) | .key]' "$pkg/package.json")" || return 1
+    [[ "$names" != "[]" ]] || return 1
+    echo "Unlocking: $names"
+    jq --argjson n "$names" '.packages |= with_entries(select(.key as $k
+        | any($n[]; $k == "node_modules/" + . or ($k | endswith("/node_modules/" + .))) | not))' \
+        "$pkg/package-lock.json" >"$pkg/package-lock.json.new" \
+        && mv "$pkg/package-lock.json.new" "$pkg/package-lock.json"
+}
+
 # step LABEL LOG CMD...: runs CMD with its output added to LOG and no stdin.
 # On a terminal LABEL shows with a running clock; afterwards a ✓ or ✗ line
 # says how long it took, and on failure where the log is.
@@ -298,7 +319,8 @@ for repo in "${repos[@]}"; do
         ind='    '
         builds=0
         jq -e '.scripts.build' "$pkg/package.json" >/dev/null 2>&1 && builds=1
-        log="$work/$i-$(basename "$pkg")"
+        # Repo and package number both: two repos may each have a "site" folder.
+        log="$work/$n.$i-$(basename "$pkg")"
 
         if (( builds )); then
             if ! step "npm ci (installing the current lock file)" "$log-before.log" indir "$pkg" npm ci \
@@ -307,6 +329,7 @@ for repo in "${repos[@]}"; do
                 continue
             fi
             if [[ -d "$pkg/dist" ]]; then
+                rm -rf "$log-dist"   # cp -R into an existing folder nests inside it
                 cp -R "$pkg/dist" "$log-dist"
                 say "${D}Kept dist/ ($(find "$log-dist" -type f | wc -l | tr -d ' ') files) to compare against${X}"
             fi
@@ -338,7 +361,10 @@ for repo in "${repos[@]}"; do
             if ! step "Raising package.json to the newest $what" "$il" \
                     indir "$pkg" npx -y npm-check-updates@latest -u --target "$target"; then
                 why="npm-check-updates failed, see $il"
-            elif ! step "npm install" "$il" indir "$pkg" npm install; then
+            elif ! step "npm install" "$il" indir "$pkg" npm install \
+                 && ! { grep -q ERESOLVE "$il" \
+                        && step "Unlocking the raised packages in the lock file" "$il" unlock_raised "$repo" "$pkg" \
+                        && step "npm install, again" "$il" indir "$pkg" npm install; }; then
                 why="npm install failed, see $il"
             elif ! step "npm update (within the ranges)" "$il" indir "$pkg" npm update; then
                 why="npm update failed, see $il"
