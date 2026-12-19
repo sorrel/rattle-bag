@@ -32,7 +32,9 @@ ${B}USAGE${X}
 ${B}OPTIONS${X}
   ${C}(none)${X}       upgrade and test; open a pull request, merge it when green
   ${C}--no-merge${X}   as above, but stop once the pull requests are open
-  ${C}--status${X}     report only: upgrades waiting, venv, Dependabot PRs, git state
+  ${C}--status${X}     report only: upgrades waiting (and whether the open pull request
+               has them), venv, how far uvup got, comments to answer, whether
+               Dependabot's pull requests are covered by uvup, git state
   ${C}--no-pr${X}      upgrade and test only; commits nothing
   ${C}-h, --help${X}   show this help
 
@@ -46,13 +48,15 @@ ${B}STEPS${X}  ${D}for each git repository holding a uv project${X}
   ${G}7 return${X}    to the default branch, and uv sync back to its lockfile
   ${G}8 report${X}    any open Dependabot pull requests
   ${G}9 merge${X}     once every pull request is open: wait for its checks, and if all
-              pass, squash-merge it and pull the default branch
+              pass and no comment waits for an answer, squash-merge it and pull
   A repository that fails step 1 is still upgraded and tested, just not committed.
   One whose tests fail (or that has no tests/) gets ${C}${PR_BRANCH}${X} committed locally,
-  never pushed, and is listed under ${R}Needs help${X}; so is any failed check.
+  never pushed, and is listed under ${R}Needs help${X}; so is any failed check or
+  unanswered comment.
 
 ${B}NEVER${X}
   ${R}✗${X} merges past a failed or pending check  ${D}nor bypasses a ruleset${X}
+  ${R}✗${X} merges with a comment unanswered       ${D}or a review thread unresolved${X}
   ${R}✗${X} merges Dependabot's pull requests      ${D}they are reported only${X}
   ${R}✗${X} pushes a lockfile whose tests failed
   ${R}✗${X} commits anything but uv.lock
@@ -101,14 +105,56 @@ have_gh=0
 command -v gh >/dev/null 2>&1 && have_gh=1
 
 # Open Dependabot pull requests into a repository's current branch, as
-# "number<TAB>title" lines. Prints nothing without gh or outside a repository.
+# "number<TAB>branch<TAB>url<TAB>title" lines. Prints nothing without gh or
+# outside a repository.
 dependabot_prs() {
     (( have_gh )) || return 0
     local branch
     branch="$(git -C "$1" branch --show-current 2>/dev/null)"
     [[ -n "$branch" ]] || return 0
     (cd "$1" && gh pr list --base "$branch" --author 'app/dependabot' --state open \
-        --json number,title --jq '.[] | "\(.number)\t\(.title)"' 2>/dev/null)
+        --json number,headRefName,url,title \
+        --jq '.[] | "\(.number)\t\(.headRefName)\t\(.url)\t\(.title)"' 2>/dev/null)
+}
+
+# "name version" for each package in the uv.lock of a project folder (relative
+# to its repository, "" for the top) at a git ref; nothing if there is none.
+lock_versions() {
+    git -C "$1" show "$2:${3:+$3/}uv.lock" 2>/dev/null | awk '
+        /^\[\[package\]\]/ { p = 1; n = ""; next }
+        p && /^name = /    { n = $3; gsub(/"/, "", n); next }
+        p && /^version = / { v = $3; gsub(/"/, "", v); print n, v; p = 0 }'
+}
+
+# Is version $1 the same as or newer than version $2?
+version_ge() { [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" == "$1" ]]; }
+
+# Feedback on a pull request still waiting for an answer, as one line ("" if
+# none): comments from anyone else since the last commit or reply of yours,
+# unresolved review threads, and requests for changes.
+ME=""
+# The $ names below belong to GraphQL and jq, not to the shell.
+# shellcheck disable=SC2016
+pr_feedback() {
+    [[ -n "$ME" ]] || ME="$(gh api user --jq .login 2>/dev/null)"
+    (cd "$1" && gh api graphql -F owner='{owner}' -F name='{repo}' -F n="$2" -f query='
+        query($owner: String!, $name: String!, $n: Int!) {
+          repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+            commits(last: 1) { nodes { commit { committedDate } } }
+            reviewThreads(first: 100) { nodes { isResolved } }
+            latestReviews(first: 50) { nodes { state } }
+            comments(last: 100) { nodes { createdAt author { login } } }
+          } } }' --jq '
+        .data.repository.pullRequest as $p
+        | ([$p.commits.nodes[].commit.committedDate]
+           + [$p.comments.nodes[] | select(.author.login == "'"$ME"'") | .createdAt] | max) as $since
+        | [$p.comments.nodes[] | select(.author.login != "'"$ME"'" and .createdAt > $since)
+           | .author.login // "ghost"] as $o
+        | ([$p.reviewThreads.nodes[] | select(.isResolved | not)] | length) as $t
+        | ([$p.latestReviews.nodes[] | select(.state == "CHANGES_REQUESTED")] | length) as $c
+        | [ (if ($o | length) > 0 then "\($o | length) comment\(if ($o | length) > 1 then "s" else "" end) from \($o | unique | join(", "))" else empty end),
+            (if $t > 0 then "\($t) unresolved thread\(if $t > 1 then "s" else "" end)" else empty end),
+            (if $c > 0 then "changes requested" else empty end) ] | join(", ")' 2>/dev/null)
 }
 
 # The flags of the first `uv sync` in a project's CI workflow, so the local venv
@@ -156,13 +202,16 @@ if (( status_only )); then
     done
 
     printf '%s' "$B"
-    printf '%-*s  %-22s  %-12s  %-24s  %-12s  %s' "$width" "Project" "Lockfile" "Venv" "uvup round" "Dependabot" "Git"
+    printf '%-*s  %-22s  %-12s  %-24s  %-18s  %s' "$width" "Project" "Lockfile" "Venv" "uvup round" "Dependabot" "Git"
     printf '%s\n' "$X"
 
+    # Details listed under the table, each "name<TAB>#n<TAB>what<TAB>detail".
+    uncovered=() feedback=()
     attention=0 to_pull=0 stuck=0
     for dir in "${projects[@]}"; do
         name="$(display "$dir")"
         repo="$(repo_of "$dir")"
+        rel="${dir#"$repo"}" rel="${rel#/}"
 
         if is_mirror "${repo:-$dir}"; then
             cell "" "$width" "$name"; printf '  '
@@ -178,13 +227,31 @@ if (( status_only )); then
             behind=$(git -C "$dir" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)
         fi
 
-        # Lockfile: would `uv lock --upgrade` change anything?
+        # The uvup pull request open in this repository, if any.
+        up_num="" up_url=""
+        if [[ -n "$repo" ]] && (( have_gh )); then
+            IFS=$'\t' read -r up_num up_url < <(cd "$repo" && gh pr list --head "$PR_BRANCH" --state open \
+                --json number,url --jq '.[0] // empty | "\(.number)\t\(.url)"' 2>/dev/null)
+        fi
+
+        # Lockfile: would `uv lock --upgrade` change anything, and is that
+        # already in the open uvup pull request? "name version" per upgrade.
+        targets=""
         if (( behind > 0 )); then
             lock_c=$Y lock_t="pull first"
         elif dry="$(cd "$dir" && uv lock --upgrade --dry-run 2>&1)"; then
+            targets="$(sed -nE 's/^(Update|Add) ([^ ]+) .* v([^ ]+)$/\2 \3/p; s/^Add ([^ ]+) v([^ ]+)$/\1 \2/p' <<<"$dry")"
             n=$(grep -cE '^(Update|Add|Remove) ' <<<"$dry")
             if (( n == 0 )); then
                 lock_c=$G lock_t="up to date"
+            elif [[ -n "$up_num" ]]; then
+                newer=$(grep -cvxF -f <(lock_versions "$repo" "origin/$PR_BRANCH" "$rel"; echo) <<<"$targets")
+                if (( newer == 0 )); then
+                    lock_c=$Y lock_t="in PR #$up_num"
+                else
+                    lock_c=$Y lock_t="in PR #$up_num, $newer newer"
+                fi
+                attention=1
             else
                 lock_c=$Y lock_t="$n upgrade$([[ $n == 1 ]] || echo s) waiting"
                 attention=1
@@ -206,8 +273,8 @@ if (( status_only )); then
 
         # uvup round: how far the last run of this script got in this repository.
         # A local uvup branch committed "not pushed" means its tests failed; an
-        # open pull request is waiting on, or failed, its checks; otherwise the
-        # last one merged.
+        # open pull request is waiting on its checks, failed them, or has
+        # comments to answer; otherwise the last one merged.
         if [[ -z "$repo" ]]; then
             up_c=$D up_t="-"
         elif [[ "$(git -C "$repo" log -1 --format=%s "refs/heads/$PR_BRANCH" 2>/dev/null)" == *"not pushed"* ]]; then
@@ -215,16 +282,20 @@ if (( status_only )); then
             stuck=1
         elif (( ! have_gh )); then
             up_c=$D up_t="no gh"
-        elif num="$(cd "$repo" && gh pr list --head "$PR_BRANCH" --state open \
-                      --json number --jq '.[0].number // empty' 2>/dev/null)" && [[ -n "$num" ]]; then
-            buckets="$(cd "$repo" && gh pr checks "$num" --json bucket --jq '.[].bucket' 2>/dev/null)"
-            if grep -qE '^(fail|cancel)$' <<<"$buckets"; then
-                up_c=$R up_t="#$num checks failed"
+        elif [[ -n "$up_num" ]]; then
+            buckets="$(cd "$repo" && gh pr checks "$up_num" --json bucket --jq '.[].bucket' 2>/dev/null)"
+            said="$(pr_feedback "$repo" "$up_num")"
+            if [[ -n "$said" ]]; then
+                up_c=$R up_t="#$up_num comments to answer"
+                feedback+=("$name"$'\t'"#$up_num"$'\t'"$said"$'\t'"$up_url")
+                stuck=1
+            elif grep -qE '^(fail|cancel)$' <<<"$buckets"; then
+                up_c=$R up_t="#$up_num checks failed"
                 stuck=1
             elif [[ -z "$buckets" ]] || grep -q '^pending$' <<<"$buckets"; then
-                up_c=$Y up_t="#$num checks running"
+                up_c=$Y up_t="#$up_num checks running"
             else
-                up_c=$Y up_t="#$num green, not merged"
+                up_c=$Y up_t="#$up_num green, not merged"
             fi
             attention=1
         elif last="$(cd "$repo" && gh pr list --head "$PR_BRANCH" --state merged --limit 1 \
@@ -235,17 +306,45 @@ if (( status_only )); then
             up_c=$D up_t="none yet"
         fi
 
-        # Dependabot: pull requests waiting on the current branch.
+        # Dependabot: open pull requests, and whether uvup already brings each
+        # package they bump to the same version or newer. One that does is
+        # closed by Dependabot itself once the uvup pull request is merged.
         if [[ -z "$repo" ]]; then
             dpb_c=$D dpb_t="-"
         elif (( ! have_gh )); then
             dpb_c=$D dpb_t="no gh"
         else
-            n=$(dependabot_prs "$repo" | grep -c .)
-            if (( n == 0 )); then
+            open=0 separate=0
+            main_lock="$(lock_versions "$repo" HEAD "$rel")"
+            while IFS=$'\t' read -r num head url title; do
+                [[ -n "$num" ]] || continue
+                open=$((open + 1))
+                said="$(pr_feedback "$repo" "$num")"
+                [[ -n "$said" ]] && feedback+=("$name"$'\t'"#$num"$'\t'"$said"$'\t'"$url") && stuck=1
+                git -C "$repo" fetch -q origin "+refs/heads/$head:refs/remotes/origin/$head" 2>/dev/null
+                bumps="$(grep -vxF -f <(printf '%s\n' "$main_lock") <(lock_versions "$repo" "origin/$head" "$rel"))"
+                why=""
+                if [[ -z "$bumps" ]]; then
+                    why="not a uv.lock change: review it on GitHub"
+                else
+                    while read -r pkg ver; do
+                        want="$(awk -v p="$pkg" '$1 == p { print $2 }' <<<"$targets"$'\n'"$main_lock" | head -1)"
+                        if [[ -z "$want" ]] || ! version_ge "$want" "$ver"; then
+                            why+="${why:+; }$pkg $ver, uvup gives ${want:-none}"
+                        fi
+                    done <<<"$bumps"
+                fi
+                if [[ -n "$why" ]]; then
+                    separate=$((separate + 1))
+                    uncovered+=("$name"$'\t'"#$num"$'\t'"$title"$'\t'"$why"$'\n'"$url")
+                fi
+            done < <(dependabot_prs "$repo")
+            if (( open == 0 )); then
                 dpb_c=$G dpb_t="none open"
+            elif (( separate == 0 )); then
+                dpb_c=$G dpb_t="$open open, in uvup"
             else
-                dpb_c=$Y dpb_t="$n open"
+                dpb_c=$Y dpb_t="$open open, $separate separate"
                 attention=1
             fi
         fi
@@ -274,20 +373,39 @@ if (( status_only )); then
         cell "$lock_c" 22 "$lock_t"; printf '  '
         cell "$venv_c" 12 "$venv_t"; printf '  '
         cell "$up_c" 24 "$up_t"; printf '  '
-        cell "$dpb_c" 12 "$dpb_t"; printf '  '
+        cell "$dpb_c" 18 "$dpb_t"; printf '  '
         printf '%s%s%s\n' "$git_c" "$git_t" "$X"
     done
+
+    # Under the table: one block per item, the second line indented under the
+    # first's text, and the link dim.
+    details() {
+        local heading="$1" colour="$2" entry name num what rest detail
+        shift 2
+        printf '\n%s%s%s\n' "$B" "$heading" "$X"
+        for entry in "$@"; do
+            IFS=$'\t' read -r name num what rest <<<"${entry%%$'\n'*}"
+            detail="${entry#*$'\n'}"; [[ "$detail" == "$entry" ]] && detail=""
+            printf '  %-*s  %s%-5s%s %s\n' "$width" "$name" "$C" "$num" "$X" "$what"
+            [[ -n "$rest" ]] && printf '  %-*s        %s%s%s\n' "$width" "" "$colour" "$rest" "$X"
+            [[ -n "$detail" ]] && printf '  %-*s        %s%s%s\n' "$width" "" "$D" "$detail" "$X"
+        done
+        return 0
+    }
+    (( ${#feedback[@]} )) && details "Comments to deal with" "$D" "${feedback[@]}"
+    (( ${#uncovered[@]} )) && details "Dependabot pull requests uvup does not cover" "$Y" "${uncovered[@]}"
 
     printf '\n'
     if (( to_pull )); then
         printf '%sSome projects are behind GitHub:%s git pull in each first, then check again.\n' "$Y" "$X"
     fi
     if (( stuck )); then
-        printf '%sSome uvup rounds are stuck%s (tests or checks failed): these need help.\n' "$R" "$X"
+        printf '%sSome uvup rounds are stuck%s (tests or checks failed, or comments to answer):\n' "$R" "$X"
+        printf 'these need help.\n'
     fi
     if (( attention )); then
-        printf '%sSome projects need attention:%s run uvup-all.sh to upgrade and open pull requests;\n' "$Y" "$X"
-        printf 'review any Dependabot pull requests on GitHub.\n'
+        printf '%sSome projects need attention:%s run uvup-all.sh to upgrade, test and merge;\n' "$Y" "$X"
+        printf 'Dependabot pull requests marked "in uvup" close themselves once it merges.\n'
     fi
     (( attention || to_pull || stuck )) && exit 1
     printf '%sAll %d projects are up to date, in sync, committed, with no Dependabot PRs.%s\n' "$G" "${#projects[@]}" "$X"
@@ -424,7 +542,7 @@ for unit in "${units[@]}"; do
 
     # Report Dependabot pull requests; they are never merged from here.
     if (( is_repo )); then
-        while IFS=$'\t' read -r num title; do
+        while IFS=$'\t' read -r num _ _ title; do
             [[ -n "$num" ]] && note "${Y}$name: Dependabot #$num open: $title${X}" && dpb=$((dpb + 1))
         done < <(dependabot_prs "$unit")
     fi
@@ -477,7 +595,8 @@ for unit in "${units[@]}"; do
     body+=$'\n\n'"Opened by uvup-all.sh after the tests passed locally. It merges this once every check is green."
     existing="$(cd "$unit" && gh pr list --base "$default" --head "$PR_BRANCH" --state open --json url --jq '.[0].url')"
     if [[ -n "$existing" ]]; then
-        (cd "$unit" && gh pr comment "$existing" --body "Replaced with a fresh upgrade:"$'\n\n'"$body" >/dev/null)
+        (cd "$unit" && gh pr edit "$existing" --body "$body" >/dev/null \
+            && gh pr comment "$existing" --body "Replaced with a fresh upgrade:"$'\n\n'"$body" >/dev/null)
         note "${G}$name: pull request updated, $existing${X}"
         opened+=("$unit"$'\t'"$existing")
         prs=$((prs + 1))
@@ -560,7 +679,11 @@ if (( do_merge && ${#opened[@]} )); then
         name="$(display "$unit")"
         wait_for_checks "$unit" "$url"
         case $? in
-            0)  if merge_pr "$unit" "$url"; then
+            0)  if said="$(pr_feedback "$unit" "${url##*/}")" && [[ -n "$said" ]]; then
+                    printf '%s%s%s  %s✗ comments to answer: %s%s\n' "$C" "$name" "$X" "$R" "$said" "$X"
+                    needs_help "$name: the checks passed, but the pull request has $said" \
+                        "answer or resolve them, then merge it or run uvup-all.sh again" "$url"
+                elif merge_pr "$unit" "$url"; then
                     git -C "$unit" pull -q --ff-only && resync "$unit"
                     printf '%s%s%s  %s✓ merged%s\n' "$C" "$name" "$X" "$G" "$X"
                     merged+=("$name: $url")
