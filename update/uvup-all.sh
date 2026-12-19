@@ -3,6 +3,10 @@
 # below a folder, test the upgrade, put the upgraded uv.lock into a pull request
 # and merge it once every check is green. Run with --help.
 
+# The workers (upgrade_unit, test_one, merge_one) are started by name through
+# run_parallel, which ShellCheck cannot follow.
+# shellcheck disable=SC2329
+
 set -uo pipefail
 
 # Colour only on a terminal; piped output stays plain.
@@ -22,6 +26,9 @@ CHECK_INTERVAL="${UVUP_CHECK_INTERVAL:-20}"
 CHECK_TIMEOUT="${UVUP_CHECK_TIMEOUT:-1800}"
 MERGE_WAITS="${UVUP_MERGE_WAITS:-30 60 120}"
 
+# How many repositories to upgrade or test at once: one per CPU core.
+JOBS="${UVUP_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
+
 usage() {
     cat <<EOT
 ${B}uvup-all.sh${X}  upgrade every uv project's lockfile and venv
@@ -38,21 +45,22 @@ ${B}OPTIONS${X}
   ${C}--no-pr${X}      upgrade and test only; commits nothing
   ${C}-h, --help${X}   show this help
 
-${B}STEPS${X}  ${D}for each git repository holding a uv project${X}
-  ${G}1 check${X}     on the default branch, nothing uncommitted, and gh present
-  ${G}2 pull${X}      fast-forward the default branch
-  ${G}3 upgrade${X}   uv lock --upgrade, then uv sync ${D}(with the flags in its tests.yml)${X}
-  ${G}4 test${X}      uv run pytest -q in each project whose lockfile changed
-  ${G}5 commit${X}    uv.lock onto the branch ${C}${PR_BRANCH}${X}, rebuilt from the default branch
-  ${G}6 push${X}      and open a pull request, or update the one already open
-  ${G}7 return${X}    to the default branch, and uv sync back to its lockfile
-  ${G}8 report${X}    any open Dependabot pull requests
-  ${G}9 merge${X}     once every pull request is open: wait for its checks, and if all
-              pass and no comment waits for an answer, squash-merge it and pull
-  A repository that fails step 1 is still upgraded and tested, just not committed.
-  One whose tests fail (or that has no tests/) gets ${C}${PR_BRANCH}${X} committed locally,
-  never pushed, and is listed under ${R}Needs help${X}; so is any failed check or
-  unanswered comment.
+${B}PASSES${X}  ${D}each runs across every repository before the next begins${X}
+  ${G}1 upgrade${X}   check it is on the default branch with nothing uncommitted, pull,
+              then uv lock --upgrade and uv sync ${D}(with the flags in its tests.yml)${X}
+  ${G}2 test${X}      uv run pytest -q in each project whose lockfile changed
+  ${G}3 commit${X}    uv.lock onto the branch ${C}${PR_BRANCH}${X}, rebuilt from the default branch;
+              push, open a pull request (or update the open one), return to
+              the default branch and uv sync back to its lockfile
+  ${G}4 merge${X}     wait for each pull request's checks; if all pass and no comment
+              waits for an answer, squash-merge it and pull
+  Passes 1, 2 and 4 run ${C}UVUP_JOBS${X} repositories at once ${D}(default: one per CPU core;
+  every pull request is watched at once)${X}. Pass 3 runs one at a time, as
+  commit signing through 1Password fails when done in parallel.
+  A repository not on its default branch, or with uncommitted work, is upgraded
+  and tested, just not committed. One whose tests fail (or that has no tests/)
+  gets ${C}${PR_BRANCH}${X} committed locally, never pushed, and is listed under ${R}Needs help${X};
+  so is any failed check or unanswered comment.
 
 ${B}NEVER${X}
   ${R}✗${X} merges past a failed or pending check  ${D}nor bypasses a ruleset${X}
@@ -445,26 +453,61 @@ failed=0 upgraded=0 current=0 prs=0 dpb=0
 note() { summary+=("$1"); }
 # Something only a person can sort out: a headline, then indented detail lines.
 needs_help() { help+=("$(printf '%s%s%s' "$R" "$1" "$X"; shift; printf '\n      %s' "$@")"); failed=1; }
-sep=''
+# A heading for each of the four passes.
+# (The first follows the script's own opening blank line.)
+phase() { (( $1 > 1 )) && printf '\n'; printf '%s%s%s  %s%s\n' "$B$C" "$1" "$X$B" "$2" "$X"; }
 
+# The work runs in passes, each across every repository before the next
+# starts: upgrade all, test all, commit and open pull requests, then merge.
+# Upgrading, testing and merging run several repositories at once; committing
+# runs one at a time, as the 1Password SSH agent fails commits signed in
+# parallel. What each pass learns about unit i is kept at index i of these.
+st_skip=() st_pr_ok=() st_default=() st_no_pr=() st_changes=() st_changed=()
+st_ufail=() st_tfail=()
+
+# Run "fn index" for each index given, in the background, at most "limit" at
+# once. Each writes its output to $work/fn.index.out and its exit status to
+# .rc, so the results can be shown in order afterwards. Shows a running count.
+run_parallel() {
+    local fn="$1" limit="$2" what="$3" i finished start=$SECONDS
+    shift 3
+    (( $# )) || return 0
+    for i in "$@"; do
+        while (( $(jobs -rp | wc -l) >= limit )); do
+            progress "$fn" "$what" "$#" "$start"; sleep 0.5
+        done
+        ( "$fn" "$i" >"$work/$fn.$i.out" 2>&1; echo $? >"$work/$fn.$i.rc" ) &
+    done
+    while (( $(jobs -rp | wc -l) > 0 )); do
+        progress "$fn" "$what" "$#" "$start"; sleep 0.5
+    done
+    wait
+    clear_status
+}
+progress() {
+    local finished
+    finished=$(find "$work" -maxdepth 1 -name "$1.*.rc" | wc -l)
+    status_line "$(printf '%s: %d of %d done  %dm%02ds' "$2" "$finished" "$3" \
+        $(((SECONDS - $4) / 60)) $(((SECONDS - $4) % 60)))"
+}
+
+# The width of the longest repository name, to align the one-line passes.
+nw=4
 for unit in "${units[@]}"; do
     name="$(display "$unit")"
-    printf '%s%s==> %s%s\n' "$sep" "$B" "$name" "$X"
-    sep=$'\n'
+    (( ${#name} > nw )) && nw=${#name}
+done
+label_cell() { printf '  %s%-*s%s  ' "$C" "$nw" "$1" "$X"; }
 
-    if is_mirror "$unit"; then
-        printf '%sA published mirror: left alone.%s\n' "$D" "$X"
-        note "${D}$name: skipped, a published mirror of $name-private${X}"
-        continue
-    fi
-
-    members=()
+# ------------------------------------------------------------ pass 1: upgrade
+# One unit, in the background: can it take a pull request, then upgrade each
+# project in it. Leaves its findings in $work/upgrade_unit.i.vars.
+upgrade_unit() {
+    local unit="${units[$1]}" dir members=() is_repo=0 log changed n prefix line branch
+    pr_ok=0 default="" no_pr="" changes="" changed_dirs="" ufail=0 counts="" fails="" dpbs=""
     while IFS= read -r dir; do members+=("$dir"); done < <(members_of "$unit")
-    is_repo=0
     [[ "$(repo_of "$unit")" == "$unit" ]] && is_repo=1
 
-    # Before upgrading: can this repository take a pull request?
-    pr_ok=0 default="" no_pr=""
     if (( open_pr )); then
         if (( ! is_repo )); then
             no_pr="not a git repository"
@@ -490,93 +533,146 @@ for unit in "${units[@]}"; do
         (( pr_ok )) || printf '%sNo pull request here: %s. Upgrading only.%s\n' "$Y" "$no_pr" "$X"
     fi
 
-    # Upgrade each project, keeping uv's account of what changed.
-    changes="" unit_failed=0 changed_dirs=()
     for dir in "${members[@]}"; do
         (( ${#members[@]} > 1 )) && printf '%s-- %s%s\n' "$D" "$(display "$dir")" "$X"
-        log="$work/$(basename "$dir").log"
+        log="$work/lock.$(basename "$dir").log"
         if ! (cd "$dir" && uv lock --upgrade 2>&1 | tee "$log") || ! sync "$dir"; then
-            needs_help "$(display "$dir"): the upgrade failed" "see the uv output above"
-            unit_failed=1
+            fails+="$dir"$'\n' ufail=1
             continue
         fi
         changed="$(grep -E '^(Updated|Added|Removed) ' "$log")"
-        if [[ -n "$changed" ]]; then
-            n=$(grep -c . <<<"$changed")
+        n=0
+        [[ -n "$changed" ]] && n=$(grep -c . <<<"$changed")
+        counts+="$dir"$'\t'"$n"$'\n'
+        (( n )) || continue
+        changed_dirs+="$dir"$'\n'
+        if (( ${#members[@]} > 1 )); then
+            prefix="$(display "$dir"): "
+            changed="$(while IFS= read -r line; do printf '%s%s\n' "$prefix" "$line"; done <<<"$changed")"
+        fi
+        changes+="$changed"$'\n'
+    done
+    (( is_repo )) && dpbs="$(dependabot_prs "$unit")"
+    declare -p pr_ok default no_pr changes changed_dirs ufail counts fails dpbs >"$work/upgrade_unit.$1.vars"
+}
+
+phase 1 "Upgrade"
+todo=()
+for i in "${!units[@]}"; do
+    st_skip[i]=0
+    is_mirror "${units[$i]}" && st_skip[i]=1 && continue
+    todo+=("$i")
+done
+run_parallel upgrade_unit "$JOBS" "Upgrading" ${todo[@]+"${todo[@]}"}
+
+for i in "${!units[@]}"; do
+    unit="${units[$i]}" name="$(display "${units[$i]}")"
+    printf '%s==> %s%s\n' "$B" "$name" "$X"
+    st_pr_ok[i]=0 st_default[i]="" st_no_pr[i]="" st_changes[i]="" st_changed[i]="" st_ufail[i]=0 st_tfail[i]=0
+    if (( st_skip[i] )); then
+        printf '%sA published mirror: left alone.%s\n' "$D" "$X"
+        note "${D}$name: skipped, a published mirror of $name-private${X}"
+        continue
+    fi
+    cat "$work/upgrade_unit.$i.out"
+    if [[ ! -f "$work/upgrade_unit.$i.vars" ]]; then
+        needs_help "$name: the upgrade stopped part way" "see the output above"
+        st_ufail[i]=1
+        continue
+    fi
+    # shellcheck disable=SC1090  # written by upgrade_unit above
+    source "$work/upgrade_unit.$i.vars"
+    st_pr_ok[i]=$pr_ok st_default[i]="$default" st_no_pr[i]="$no_pr" st_changes[i]="$changes"
+    st_changed[i]="$changed_dirs" st_ufail[i]=$ufail
+    while IFS=$'\t' read -r dir n; do
+        [[ -n "$dir" ]] || continue
+        if (( n )); then
             note "${G}$(display "$dir"): $n package$([[ $n == 1 ]] || echo s) changed${X}"
             upgraded=$((upgraded + 1))
-            changed_dirs+=("$dir")
-            if (( ${#members[@]} > 1 )); then
-                prefix="$(display "$dir"): "
-                changed="$(while IFS= read -r line; do printf '%s%s\n' "$prefix" "$line"; done <<<"$changed")"
-            fi
-            changes+="$changed"$'\n'
         else
             current=$((current + 1))
         fi
-    done
+    done <<<"$counts"
+    while IFS= read -r dir; do
+        [[ -n "$dir" ]] && needs_help "$(display "$dir"): the upgrade failed" "see the uv output above"
+    done <<<"$fails"
+    # Dependabot pull requests are reported; they are never merged from here.
+    while IFS=$'\t' read -r num _ _ title; do
+        [[ -n "$num" ]] && note "${Y}$name: Dependabot #$num open: $title${X}" && dpb=$((dpb + 1))
+    done <<<"$dpbs"
+done
 
-    # Test every project whose lockfile changed, before anything is committed.
-    tests_failed=0
-    if (( ! unit_failed )); then
-        for dir in "${changed_dirs[@]}"; do
-            tlog="$work/$(basename "$dir").tests.log"
-            label="$(display "$dir")"
-            status_line "Testing $label: running pytest"
-            run_tests "$dir" "$tlog"
-            rc=$?
-            clear_status
-            case $rc in
-                0)  printf 'Testing %s%s%s  %s✓ %s%s\n' "$C" "$label" "$X" "$G" "$(pytest_result "$tlog")" "$X" ;;
-                2)  printf 'Testing %s%s%s  %s✗ no tests/ folder%s\n' "$C" "$label" "$X" "$R" "$X"
-                    needs_help "$label: has no tests, so its upgrade cannot be checked" \
-                        "add a tests/ folder and .github/workflows/tests.yml (copy one from a sibling repo)"
-                    tests_failed=1 ;;
-                *)  printf 'Testing %s%s%s  %s✗ %s%s\n' "$C" "$label" "$X" "$R" "$(pytest_result "$tlog")" "$X"
-                    tail -n 15 "$tlog" | sed "s/^/    ${D}/; s/\$/${X}/"
-                    needs_help "$label: tests failed on the upgraded lockfile" "full log: $tlog"
-                    tests_failed=1 ;;
-            esac
-        done
+# --------------------------------------------------------------- pass 2: test
+# Every project whose lockfile changed, before anything is committed.
+t_unit=() t_dir=()
+for i in "${!units[@]}"; do
+    (( st_skip[i] || st_ufail[i] )) && continue
+    while IFS= read -r dir; do
+        [[ -n "$dir" ]] && t_unit+=("$i") && t_dir+=("$dir")
+    done <<<"${st_changed[i]}"
+done
+test_one() { run_tests "${t_dir[$1]}" "$work/test.$1.log"; }
+
+phase 2 "Test"
+run_parallel test_one "$JOBS" "Testing" ${t_dir[@]+"${!t_dir[@]}"}
+for k in ${t_dir[@]+"${!t_dir[@]}"}; do
+    i="${t_unit[$k]}" tlog="$work/test.$k.log" label="$(display "${t_dir[$k]}")"
+    rc="$(cat "$work/test_one.$k.rc" 2>/dev/null || echo 1)"
+    label_cell "$label"
+    case $rc in
+        0)  printf '%s✓ %s%s\n' "$G" "$(pytest_result "$tlog")" "$X" ;;
+        2)  printf '%s✗ no tests/ folder%s\n' "$R" "$X"
+            needs_help "$label: has no tests, so its upgrade cannot be checked" \
+                "add a tests/ folder and .github/workflows/tests.yml (copy one from a sibling repo)"
+            st_tfail[i]=1 ;;
+        *)  printf '%s✗ %s%s\n' "$R" "$(pytest_result "$tlog")" "$X"
+            tail -n 15 "$tlog" | sed "s/^/      ${D}/; s/\$/${X}/"
+            needs_help "$label: tests failed on the upgraded lockfile" "full log: $tlog"
+            st_tfail[i]=1 ;;
+    esac
+done
+(( ${#t_dir[@]} )) || printf '  %sNothing changed, so nothing to test.%s\n' "$D" "$X"
+
+# ------------------------------------------- pass 3: commit and pull requests
+(( open_pr )) && phase 3 "Commit and open pull requests"
+committed=0
+for i in "${!units[@]}"; do
+    (( open_pr )) || break
+    (( st_skip[i] )) && continue
+    unit="${units[$i]}" name="$(display "${units[$i]}")"
+    default="${st_default[i]}" changes="${st_changes[i]}"
+
+    if (( ! st_pr_ok[i] )); then
+        [[ -n "$changes" ]] && note "${Y}$name: not committed, ${st_no_pr[i]}${X}"
+        continue
     fi
-
-    # Report Dependabot pull requests; they are never merged from here.
-    if (( is_repo )); then
-        while IFS=$'\t' read -r num _ _ title; do
-            [[ -n "$num" ]] && note "${Y}$name: Dependabot #$num open: $title${X}" && dpb=$((dpb + 1))
-        done < <(dependabot_prs "$unit")
-    fi
-
-    (( pr_ok )) || { [[ -n "$no_pr" && -n "$changes" ]] && note "${Y}$name: not committed, $no_pr${X}"; continue; }
-    if (( unit_failed )); then
+    if (( st_ufail[i] )); then
         note "${Y}$name: no pull request, an upgrade failed; uv.lock left uncommitted${X}"
         continue
     fi
-    if [[ -z "$(git -C "$unit" status --porcelain -- '*uv.lock')" ]]; then
-        continue
-    fi
+    [[ -n "$(git -C "$unit" status --porcelain -- '*uv.lock')" ]] || continue
+    committed=$((committed + 1))
+    label_cell "$name"
 
     # Commit uv.lock on the pull-request branch, rebuilt from the default branch.
-    msg="Upgrade uv.lock"$'\n\n'"$(sed '/^$/d; s/^/    /' <<<"$changes")"
-    if (( tests_failed )); then
-        printf 'Committing uv.lock on %s%s%s locally; %snot pushed%s, as the tests failed.\n' \
-            "$C" "$PR_BRANCH" "$X" "$Y" "$X"
-        msg="Upgrade uv.lock (tests fail; not pushed)"$'\n\n'"$(sed '/^$/d; s/^/    /' <<<"$changes")"
-    else
-        printf 'Committing uv.lock on %s%s%s and pushing.\n' "$C" "$PR_BRANCH" "$X"
-    fi
+    msg="Upgrade uv.lock"
+    (( st_tfail[i] )) && msg+=" (tests fail; not pushed)"
+    msg+=$'\n\n'"$(sed '/^$/d; s/^/    /' <<<"$changes")"
     git -C "$unit" fetch -q --prune origin 2>/dev/null
     if ! git -C "$unit" switch -q -C "$PR_BRANCH"; then
+        printf '%s✗ could not make the branch%s\n' "$R" "$X"
         needs_help "$name: could not make the branch $PR_BRANCH" "uv.lock is left uncommitted on $default"
         continue
     fi
     git -C "$unit" add -A -- '*uv.lock'
     if ! git -C "$unit" commit -q -m "$msg"; then
+        printf '%s✗ commit failed%s\n' "$R" "$X"
         needs_help "$name: the commit failed (is 1Password locked?)" "uv.lock is left staged on $PR_BRANCH"
         continue
     fi
 
-    if (( tests_failed )); then
+    if (( st_tfail[i] )); then
+        printf '%scommitted on %s locally, not pushed: the tests failed%s\n' "$Y" "$PR_BRANCH" "$X"
         if git -C "$unit" switch -q "$default"; then
             resync "$unit"
             help[${#help[@]}-1]+="$(printf '\n      %s' "to investigate: cd $unit && git switch $PR_BRANCH")"
@@ -587,6 +683,7 @@ for unit in "${units[@]}"; do
     fi
 
     if ! git -C "$unit" push -q --force-with-lease -u origin "$PR_BRANCH"; then
+        printf '%s✗ push failed%s\n' "$R" "$X"
         needs_help "$name: the push failed" "the commit is on the local branch $PR_BRANCH"
         continue
     fi
@@ -597,15 +694,18 @@ for unit in "${units[@]}"; do
     if [[ -n "$existing" ]]; then
         (cd "$unit" && gh pr edit "$existing" --body "$body" >/dev/null \
             && gh pr comment "$existing" --body "Replaced with a fresh upgrade:"$'\n\n'"$body" >/dev/null)
+        printf '%s✓ pushed, pull request updated%s  %s%s%s\n' "$G" "$X" "$D" "$existing" "$X"
         note "${G}$name: pull request updated, $existing${X}"
         opened+=("$unit"$'\t'"$existing")
         prs=$((prs + 1))
     elif url="$(cd "$unit" && gh pr create --base "$default" --head "$PR_BRANCH" \
                  --title "Upgrade uv.lock" --body "$body")"; then
+        printf '%s✓ pushed, pull request opened%s  %s%s%s\n' "$G" "$X" "$D" "$url" "$X"
         note "${G}$name: pull request opened, $url${X}"
         opened+=("$unit"$'\t'"$url")
         prs=$((prs + 1))
     else
+        printf '%s✗ pushed, but no pull request%s\n' "$R" "$X"
         needs_help "$name: pushed $PR_BRANCH, but could not open the pull request" \
             "open it on GitHub, or run uvup-all.sh again"
     fi
@@ -617,8 +717,9 @@ for unit in "${units[@]}"; do
         note "${Y}$name: left on the branch $PR_BRANCH${X}"
     fi
 done
+(( open_pr && ! committed )) && printf '  %sNothing to commit.%s\n' "$D" "$X"
 
-# ----------------------------------------------------------------- merge pass
+# -------------------------------------------------------------- pass 4: merge
 # Every pull request is open by now, so CI has been running in all of them at
 # once; take each in turn, wait for its checks, and merge it if all pass.
 
@@ -672,32 +773,55 @@ merge_pr() {
     return 1
 }
 
+# One pull request, in the background: wait for its checks, look for comments
+# waiting for an answer, merge, pull. Leaves the outcome in a .vars file.
+merge_one() {
+    local unit="${opened[$1]%%$'\t'*}" url="${opened[$1]#*$'\t'}"
+    outcome="" said="" bad_checks="" merge_error=""
+    wait_for_checks "$unit" "$url"
+    case $? in
+        0)  said="$(pr_feedback "$unit" "${url##*/}")"
+            if [[ -n "$said" ]]; then
+                outcome=feedback
+            elif merge_pr "$unit" "$url"; then
+                outcome=merged
+                git -C "$unit" pull -q --ff-only && resync "$unit"
+            else
+                outcome=refused
+            fi ;;
+        1)  outcome=failed ;;
+        *)  outcome="timeout" ;;
+    esac
+    declare -p outcome said bad_checks merge_error >"$work/merge_one.$1.vars"
+}
+
 if (( do_merge && ${#opened[@]} )); then
-    printf '\n%s==> Merging%s\n' "$B" "$X"
-    for entry in "${opened[@]}"; do
-        unit="${entry%%$'\t'*}" url="${entry#*$'\t'}"
-        name="$(display "$unit")"
-        wait_for_checks "$unit" "$url"
-        case $? in
-            0)  if said="$(pr_feedback "$unit" "${url##*/}")" && [[ -n "$said" ]]; then
-                    printf '%s%s%s  %s✗ comments to answer: %s%s\n' "$C" "$name" "$X" "$R" "$said" "$X"
-                    needs_help "$name: the checks passed, but the pull request has $said" \
-                        "answer or resolve them, then merge it or run uvup-all.sh again" "$url"
-                elif merge_pr "$unit" "$url"; then
-                    git -C "$unit" pull -q --ff-only && resync "$unit"
-                    printf '%s%s%s  %s✓ merged%s\n' "$C" "$name" "$X" "$G" "$X"
-                    merged+=("$name: $url")
-                else
-                    printf '%s%s%s  %s✗ merge refused%s\n' "$C" "$name" "$X" "$R" "$X"
-                    needs_help "$name: the checks passed, but GitHub refused the merge" \
-                        "${merge_error:-no reason given}" "$url"
-                fi ;;
-            1)  printf '%s%s%s  %s✗ checks failed: %s%s\n' "$C" "$name" "$X" "$R" "$bad_checks" "$X"
-                needs_help "$name: checks failed: $bad_checks" "$url" ;;
-            *)  printf '%s%s%s  %s✗ checks still pending after %d minutes%s\n' \
-                    "$C" "$name" "$X" "$Y" $((CHECK_TIMEOUT / 60)) "$X"
-                needs_help "$name: checks were still pending after $((CHECK_TIMEOUT / 60)) minutes" \
-                    "merge it by hand once they pass: $url" ;;
+    phase 4 "Merge"
+    [[ -n "$ME" ]] || ME="$(gh api user --jq .login 2>/dev/null)"
+    # Every pull request is watched at once: the wait is the slowest one's.
+    run_parallel merge_one "${#opened[@]}" "Waiting for checks, then merging" "${!opened[@]}"
+    for k in "${!opened[@]}"; do
+        unit="${opened[$k]%%$'\t'*}" url="${opened[$k]#*$'\t'}" name="$(display "$unit")"
+        outcome="" said="" bad_checks="" merge_error=""
+        # shellcheck disable=SC1090  # written by merge_one above
+        [[ -f "$work/merge_one.$k.vars" ]] && source "$work/merge_one.$k.vars"
+        label_cell "$name"
+        case $outcome in
+            merged)   printf '%s✓ merged%s\n' "$G" "$X"
+                      merged+=("$name: $url") ;;
+            feedback) printf '%s✗ comments to answer: %s%s\n' "$R" "$said" "$X"
+                      needs_help "$name: the checks passed, but the pull request has $said" \
+                          "answer or resolve them, then merge it or run uvup-all.sh again" "$url" ;;
+            refused)  printf '%s✗ merge refused%s\n' "$R" "$X"
+                      needs_help "$name: the checks passed, but GitHub refused the merge" \
+                          "${merge_error:-no reason given}" "$url" ;;
+            failed)   printf '%s✗ checks failed: %s%s\n' "$R" "$bad_checks" "$X"
+                      needs_help "$name: checks failed: $bad_checks" "$url" ;;
+            timeout)  printf '%s✗ checks still pending after %d minutes%s\n' "$Y" $((CHECK_TIMEOUT / 60)) "$X"
+                      needs_help "$name: checks were still pending after $((CHECK_TIMEOUT / 60)) minutes" \
+                          "merge it by hand once they pass: $url" ;;
+            *)        printf '%s✗ stopped part way%s\n' "$R" "$X"
+                      needs_help "$name: the merge step stopped part way" "$url" ;;
         esac
     done
 fi
@@ -713,11 +837,11 @@ printf '%s\n' "$X"
 
 if (( ${#merged[@]} )); then
     printf '\n%sMerged%s %s(main pulled, venv synced)%s\n' "$B" "$X" "$D" "$X"
-    printf '  %s✓%s %s\n' "$G" "$X" "${merged[@]}"
+    for entry in "${merged[@]}"; do printf '  %s✓%s %s\n' "$G" "$X" "$entry"; done
 fi
 if (( ${#help[@]} )); then
     printf '\n%s%sNeeds help%s\n' "$B" "$R" "$X"
-    printf '  %s✗%s %s\n' "$R" "$X" "${help[@]}"
+    for entry in "${help[@]}"; do printf '  %s✗%s %s\n' "$R" "$X" "$entry"; done
 fi
 printf '\n'
 
