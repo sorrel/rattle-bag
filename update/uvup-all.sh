@@ -207,14 +207,19 @@ sync() {
 run_tests() {
     [[ -d "$1/tests" ]] || return 2
     # A wide COLUMNS keeps pytest from cutting its one-line failure reasons short.
-    { sync "$1" -q && (cd "$1" && COLUMNS=160 uv run pytest -q); } >"$2" 2>&1 || return 1
+    { sync "$1" -q && (cd "$1" && COLUMNS=160 PYTHONUNBUFFERED=1 uv run pytest -q); } >"$2" 2>&1 || return 1
 }
 
 # The last line of pytest's report ("158 passed in 3.2s"), without its rule.
 pytest_result() { grep -v '^\s*$' "$1" | tail -1 | sed -E 's/^=+ *//; s/ *=+$//'; }
 
 # A status line that is rewritten in place on a terminal and absent otherwise.
-status_line() { [[ -t 1 ]] && printf '\r\033[K  %s%s%s' "$D" "$1" "$X"; return 0; }
+status_line() {
+    [[ -t 1 ]] || return 0
+    local cols="${COLUMNS:-$(tput cols 2>/dev/null || echo 100)}" text="$1"
+    (( ${#text} > cols - 4 )) && text="${text:0:cols-5}…"
+    printf '\r\033[K  %s%s%s' "$D" "$text" "$X"
+}
 clear_status() { [[ -t 1 ]] && printf '\r\033[K'; return 0; }
 
 display() { local n="${1#"$root"/}"; [[ "$1" == "$root" ]] && n="$(basename "$root")"; printf '%s' "$n"; }
@@ -489,28 +494,40 @@ st_ufail=() st_tfail=()
 
 # Run "fn index" for each index given, in the background, at most "limit" at
 # once. Each writes its output to $work/fn.index.out and its exit status to
-# .rc, so the results can be shown in order afterwards. Shows a running count.
+# .rc. As each one finishes, "report index" shows its result straight away;
+# meanwhile a status line names those still running, each as "label index"
+# gives it (with any progress it knows), and the time so far.
 run_parallel() {
-    local fn="$1" limit="$2" what="$3" i finished start=$SECONDS
-    shift 3
-    (( $# )) || return 0
-    for i in "$@"; do
-        while (( $(jobs -rp | wc -l) >= limit )); do
-            progress "$fn" "$what" "$#" "$start"; sleep 0.5
+    local fn="$1" limit="$2" what="$3" label="$4" report="$5" i names start=$SECONDS
+    shift 5
+    local queue=("$@") running=() still=()
+    while (( ${#queue[@]} + ${#running[@]} )); do
+        while (( ${#queue[@]} && ${#running[@]} < limit )); do
+            i="${queue[0]}" queue=("${queue[@]:1}")
+            ( "$fn" "$i" >"$work/$fn.$i.out" 2>&1
+              echo $? >"$work/$fn.$i.rc.part" && mv "$work/$fn.$i.rc.part" "$work/$fn.$i.rc" ) &
+            running+=("$i")
         done
-        ( "$fn" "$i" >"$work/$fn.$i.out" 2>&1; echo $? >"$work/$fn.$i.rc" ) &
-    done
-    while (( $(jobs -rp | wc -l) > 0 )); do
-        progress "$fn" "$what" "$#" "$start"; sleep 0.5
+        still=()
+        for i in "${running[@]}"; do
+            if [[ -f "$work/$fn.$i.rc" ]]; then
+                clear_status
+                "$report" "$i"
+            else
+                still+=("$i")
+            fi
+        done
+        running=(${still[@]+"${still[@]}"})
+        if (( ${#running[@]} )); then
+            names=""
+            for i in "${running[@]}"; do names+="${names:+, }$("$label" "$i")"; done
+            status_line "$(printf '%s %s  %dm%02ds' "$what" "$names" \
+                $(((SECONDS - start) / 60)) $(((SECONDS - start) % 60)))"
+            sleep 0.5
+        fi
     done
     wait
     clear_status
-}
-progress() {
-    local finished
-    finished=$(find "$work" -maxdepth 1 -name "$1.*.rc" | wc -l)
-    status_line "$(printf '%s: %d of %d done  %dm%02ds' "$2" "$finished" "$3" \
-        $(((SECONDS - $4) / 60)) $(((SECONDS - $4) % 60)))"
 }
 
 # The width of the longest repository name, to align the one-line passes.
@@ -583,15 +600,6 @@ upgrade_unit() {
     declare -p pr_ok default no_pr changes changed_dirs ufail counts fails dpbs >"$work/upgrade_unit.$1.vars"
 }
 
-phase 1 "Upgrade"
-todo=()
-for i in "${!units[@]}"; do
-    st_skip[i]=0
-    is_mirror "${units[$i]}" && st_skip[i]=1 && continue
-    todo+=("$i")
-done
-run_parallel upgrade_unit "$JOBS" "Upgrading" ${todo[@]+"${todo[@]}"}
-
 # uv's own "Updated pkg vA -> vB" lines (each maybe led by "project: "), as a
 # small table under the repository's line: names aligned, old version dim,
 # new one green. Widths are measured on the plain text, colour added after.
@@ -618,22 +626,20 @@ package_table() {
     return 0
 }
 
-for i in "${!units[@]}"; do
-    unit="${units[$i]}" name="$(display "${units[$i]}")"
-    st_pr_ok[i]=0 st_default[i]="" st_no_pr[i]="" st_changes[i]="" st_changed[i]="" st_ufail[i]=0 st_tfail[i]=0
+# One unit's upgrade, shown as soon as it finishes.
+show_upgrade() {
+    local i="$1" name total dir n aside num title
+    local pr_ok default no_pr changes changed_dirs ufail counts fails dpbs
+    name="$(display "${units[$i]}")"
     label_cell "$name"
-    if (( st_skip[i] )); then
-        printf '%spublished mirror, left alone%s\n' "$D" "$X"
-        continue
-    fi
     if [[ ! -f "$work/upgrade_unit.$i.vars" ]]; then
         printf '%s✗ stopped part way%s\n' "$R" "$X"
         tail -n 8 "$work/upgrade_unit.$i.out" | sed "s/^/      ${D}/; s/\$/${X}/"
         needs_help "$name: the upgrade stopped part way" "see the uv output above"
         st_ufail[i]=1
-        continue
+        return 0
     fi
-    # shellcheck disable=SC1090  # written by upgrade_unit above
+    # shellcheck disable=SC1090  # written by upgrade_unit above; locals here
     source "$work/upgrade_unit.$i.vars"
     st_pr_ok[i]=$pr_ok st_default[i]="$default" st_no_pr[i]="$no_pr" st_changes[i]="$changes"
     st_changed[i]="$changed_dirs" st_ufail[i]=$ufail
@@ -663,7 +669,23 @@ for i in "${!units[@]}"; do
     while IFS=$'\t' read -r num _ _ title; do
         [[ -n "$num" ]] && note "${Y}$name: Dependabot #$num open: $title${X}" && dpb=$((dpb + 1))
     done <<<"$dpbs"
+}
+label_upgrade() { display "${units[$1]}"; }
+
+phase 1 "Upgrade"
+todo=()
+for i in "${!units[@]}"; do
+    st_skip[i]=0 st_pr_ok[i]=0 st_default[i]="" st_no_pr[i]="" st_changes[i]="" st_changed[i]=""
+    st_ufail[i]=0 st_tfail[i]=0
+    if is_mirror "${units[$i]}"; then
+        st_skip[i]=1
+        label_cell "$(display "${units[$i]}")"
+        printf '%spublished mirror, left alone%s\n' "$D" "$X"
+        continue
+    fi
+    todo+=("$i")
 done
+run_parallel upgrade_unit "$JOBS" "Upgrading:" label_upgrade show_upgrade ${todo[@]+"${todo[@]}"}
 
 # --------------------------------------------------------------- pass 2: test
 # Every project whose lockfile changed, before anything is committed.
@@ -690,9 +712,9 @@ failures() {
     return 0
 }
 
-phase 2 "Test"
-run_parallel test_one "$JOBS" "Testing" ${t_dir[@]+"${!t_dir[@]}"}
-for k in ${t_dir[@]+"${!t_dir[@]}"}; do
+# One project's tests, shown as soon as they finish.
+show_test() {
+    local k="$1" i tlog label rc
     i="${t_unit[$k]}" tlog="$work/test.$k.log" label="$(display "${t_dir[$k]}")"
     rc="$(cat "$work/test_one.$k.rc" 2>/dev/null || echo 1)"
     label_cell "$label"
@@ -707,7 +729,23 @@ for k in ${t_dir[@]+"${!t_dir[@]}"}; do
             needs_help "$label: tests failed on the upgraded lockfile" "full log: $tlog"
             st_tfail[i]=1 ;;
     esac
-done
+}
+# A running suite as "name 143 run, 75%": the tests pytest has reported so far
+# (its progress characters, the line being written included), and the last
+# percentage it printed. "name starting" while the venv syncs.
+label_test() {
+    local log="$work/test.$1.log" ran pct
+    ran=$(grep -aE '^[.FEsxX]+( *\[ *[0-9]+%\])?$' "$log" 2>/dev/null | tr -cd '.FEsxX' | wc -c | tr -d ' ')
+    pct="$(grep -aoE '\[ *[0-9]+%\]' "$log" 2>/dev/null | tail -n 1 | tr -dc '0-9')"
+    if (( ran )); then
+        printf '%s %d run%s' "$(display "${t_dir[$1]}")" "$ran" "${pct:+, $pct%}"
+    else
+        printf '%s starting' "$(display "${t_dir[$1]}")"
+    fi
+}
+
+phase 2 "Test"
+run_parallel test_one "$JOBS" "Testing:" label_test show_test ${t_dir[@]+"${!t_dir[@]}"}
 (( ${#t_dir[@]} )) || printf '  %sNothing changed, so nothing to test.%s\n' "$D" "$X"
 
 # ------------------------------------------- pass 3: commit and pull requests
@@ -825,6 +863,13 @@ wait_for_checks() {
             clear_status
             return 2
         fi
+        if [[ -n "${progress_file:-}" ]]; then
+            if (( pass + pend )); then
+                printf '%d/%d checks' "$pass" $((pass + pend)) >"$progress_file"
+            else
+                printf 'waiting for checks' >"$progress_file"
+            fi
+        fi
         status_line "$(printf '%s: checks %d passed, %d pending  %dm%02ds' "$(display "$dir")" \
             "$pass" "$pend" $(((SECONDS - start) / 60)) $(((SECONDS - start) % 60)))"
         sleep "$CHECK_INTERVAL"
@@ -838,6 +883,7 @@ merge_pr() {
     merge_error=""
     for wait in 0 $MERGE_WAITS; do
         if (( wait )); then
+            [[ -n "${progress_file:-}" ]] && printf 'merge refused, retrying' >"$progress_file"
             status_line "$(display "$dir"): merge refused, trying again in ${wait}s"
             sleep "$wait"
             clear_status
@@ -852,7 +898,7 @@ merge_pr() {
 # waiting for an answer, merge, pull. Leaves the outcome in a .vars file.
 merge_one() {
     local unit="${opened[$1]%%$'\t'*}" url="${opened[$1]#*$'\t'}"
-    outcome="" said="" bad_checks="" merge_error=""
+    outcome="" said="" bad_checks="" merge_error="" progress_file="$work/merge_one.$1.progress"
     wait_for_checks "$unit" "$url"
     case $? in
         0)  said="$(pr_feedback "$unit" "${url##*/}")"
@@ -870,35 +916,43 @@ merge_one() {
     declare -p outcome said bad_checks merge_error >"$work/merge_one.$1.vars"
 }
 
+# One pull request's outcome, shown as soon as it is known.
+show_merge() {
+    local k="$1" unit url name outcome="" said="" bad_checks="" merge_error=""
+    unit="${opened[$k]%%$'\t'*}" url="${opened[$k]#*$'\t'}" name="$(display "$unit")"
+    # shellcheck disable=SC1090  # written by merge_one above; locals here
+    [[ -f "$work/merge_one.$k.vars" ]] && source "$work/merge_one.$k.vars"
+    label_cell "$name"
+    case $outcome in
+        merged)   printf '%s✓ merged%s\n' "$G" "$X"
+                  merged+=("$name: $url") ;;
+        feedback) printf '%s✗ comments to answer: %s%s\n' "$R" "$said" "$X"
+                  needs_help "$name: the checks passed, but the pull request has $said" \
+                      "answer or resolve them, then merge it or run uvup-all.sh again" "$url" ;;
+        refused)  printf '%s✗ merge refused%s\n' "$R" "$X"
+                  needs_help "$name: the checks passed, but GitHub refused the merge" \
+                      "${merge_error:-no reason given}" "$url" ;;
+        failed)   printf '%s✗ checks failed: %s%s\n' "$R" "$bad_checks" "$X"
+                  needs_help "$name: checks failed: $bad_checks" "$url" ;;
+        timeout)  printf '%s✗ checks still pending after %d minutes%s\n' "$Y" $((CHECK_TIMEOUT / 60)) "$X"
+                  needs_help "$name: checks were still pending after $((CHECK_TIMEOUT / 60)) minutes" \
+                      "merge it by hand once they pass: $url" ;;
+        *)        printf '%s✗ stopped part way%s\n' "$R" "$X"
+                  needs_help "$name: the merge step stopped part way" "$url" ;;
+    esac
+}
+# A pull request still waiting, as "name 3/5 checks" once its checks show.
+label_merge() {
+    local p=""
+    [[ -f "$work/merge_one.$1.progress" ]] && p="$(cat "$work/merge_one.$1.progress")"
+    printf '%s %s' "$(display "${opened[$1]%%$'\t'*}")" "${p:-waiting}"
+}
+
 if (( do_merge && ${#opened[@]} )); then
     phase 4 "Merge"
     [[ -n "$ME" ]] || ME="$(gh api user --jq .login 2>/dev/null)"
     # Every pull request is watched at once: the wait is the slowest one's.
-    run_parallel merge_one "${#opened[@]}" "Waiting for checks, then merging" "${!opened[@]}"
-    for k in "${!opened[@]}"; do
-        unit="${opened[$k]%%$'\t'*}" url="${opened[$k]#*$'\t'}" name="$(display "$unit")"
-        outcome="" said="" bad_checks="" merge_error=""
-        # shellcheck disable=SC1090  # written by merge_one above
-        [[ -f "$work/merge_one.$k.vars" ]] && source "$work/merge_one.$k.vars"
-        label_cell "$name"
-        case $outcome in
-            merged)   printf '%s✓ merged%s\n' "$G" "$X"
-                      merged+=("$name: $url") ;;
-            feedback) printf '%s✗ comments to answer: %s%s\n' "$R" "$said" "$X"
-                      needs_help "$name: the checks passed, but the pull request has $said" \
-                          "answer or resolve them, then merge it or run uvup-all.sh again" "$url" ;;
-            refused)  printf '%s✗ merge refused%s\n' "$R" "$X"
-                      needs_help "$name: the checks passed, but GitHub refused the merge" \
-                          "${merge_error:-no reason given}" "$url" ;;
-            failed)   printf '%s✗ checks failed: %s%s\n' "$R" "$bad_checks" "$X"
-                      needs_help "$name: checks failed: $bad_checks" "$url" ;;
-            timeout)  printf '%s✗ checks still pending after %d minutes%s\n' "$Y" $((CHECK_TIMEOUT / 60)) "$X"
-                      needs_help "$name: checks were still pending after $((CHECK_TIMEOUT / 60)) minutes" \
-                          "merge it by hand once they pass: $url" ;;
-            *)        printf '%s✗ stopped part way%s\n' "$R" "$X"
-                      needs_help "$name: the merge step stopped part way" "$url" ;;
-        esac
-    done
+    run_parallel merge_one "${#opened[@]}" "Checks:" label_merge show_merge "${!opened[@]}"
 fi
 
 # -------------------------------------------------------------------- summary
