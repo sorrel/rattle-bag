@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # uvup-all.sh: run `uvup` (uv lock --upgrade; uv sync) in every uv project at or
-# below a folder, and optionally put the upgraded uv.lock into a pull request.
-# Run with --help.
+# below a folder, test the upgrade, put the upgraded uv.lock into a pull request
+# and merge it once every check is green. Run with --help.
 
 set -uo pipefail
 
@@ -16,6 +16,12 @@ fi
 # on each run, so an open pull request is replaced, never stacked.
 PR_BRANCH="uvup"
 
+# How often to look at a pull request's checks, and for how long, in seconds;
+# then the waits between merge attempts while the rulesets still say no.
+CHECK_INTERVAL="${UVUP_CHECK_INTERVAL:-20}"
+CHECK_TIMEOUT="${UVUP_CHECK_TIMEOUT:-1800}"
+MERGE_WAITS="${UVUP_MERGE_WAITS:-30 60 120}"
+
 usage() {
     cat <<EOT
 ${B}uvup-all.sh${X}  upgrade every uv project's lockfile and venv
@@ -24,25 +30,33 @@ ${B}USAGE${X}
   uvup-all.sh ${C}[option]${X} ${C}[folder]${X}     ${D}folder defaults to the one holding rattle-bag/${X}
 
 ${B}OPTIONS${X}
-  ${C}(none)${X}       upgrade, then commit uv.lock, push and open a pull request
+  ${C}(none)${X}       upgrade and test; open a pull request, merge it when green
+  ${C}--no-merge${X}   as above, but stop once the pull requests are open
   ${C}--status${X}     report only: upgrades waiting, venv, Dependabot PRs, git state
-  ${C}--no-pr${X}      uv lock --upgrade, then uv sync; commits nothing
+  ${C}--no-pr${X}      upgrade and test only; commits nothing
   ${C}-h, --help${X}   show this help
 
 ${B}STEPS${X}  ${D}for each git repository holding a uv project${X}
   ${G}1 check${X}     on the default branch, nothing uncommitted, and gh present
   ${G}2 pull${X}      fast-forward the default branch
-  ${G}3 upgrade${X}   uv lock --upgrade, then uv sync
-  ${G}4 commit${X}    uv.lock onto the branch ${C}${PR_BRANCH}${X}, rebuilt from the default branch
-  ${G}5 push${X}      and open a pull request, or update the one already open
-  ${G}6 return${X}    to the default branch, and uv sync back to its lockfile
-  ${G}7 report${X}    any open Dependabot pull requests
-  A repository that fails step 1 is still upgraded, just not committed.
+  ${G}3 upgrade${X}   uv lock --upgrade, then uv sync ${D}(with the flags in its tests.yml)${X}
+  ${G}4 test${X}      uv run pytest -q in each project whose lockfile changed
+  ${G}5 commit${X}    uv.lock onto the branch ${C}${PR_BRANCH}${X}, rebuilt from the default branch
+  ${G}6 push${X}      and open a pull request, or update the one already open
+  ${G}7 return${X}    to the default branch, and uv sync back to its lockfile
+  ${G}8 report${X}    any open Dependabot pull requests
+  ${G}9 merge${X}     once every pull request is open: wait for its checks, and if all
+              pass, squash-merge it and pull the default branch
+  A repository that fails step 1 is still upgraded and tested, just not committed.
+  One whose tests fail (or that has no tests/) gets ${C}${PR_BRANCH}${X} committed locally,
+  never pushed, and is listed under ${R}Needs help${X}; so is any failed check.
 
 ${B}NEVER${X}
-  ${R}✗${X} merges a pull request        ${D}its own or Dependabot's; merging is your call${X}
+  ${R}✗${X} merges past a failed or pending check  ${D}nor bypasses a ruleset${X}
+  ${R}✗${X} merges Dependabot's pull requests      ${D}they are reported only${X}
+  ${R}✗${X} pushes a lockfile whose tests failed
   ${R}✗${X} commits anything but uv.lock
-  ${R}✗${X} touches a published mirror   ${D}a folder X beside X-private, made by a publish script${X}
+  ${R}✗${X} touches a published mirror             ${D}a folder X beside X-private, made by a publish script${X}
 
 ${B}NEEDS${X}  uv, git ${D}·${X} gh for pull requests
 EOT
@@ -52,11 +66,12 @@ EOT
 echo
 trap echo EXIT
 
-status_only=0 open_pr=1
+status_only=0 open_pr=1 do_merge=1
 case "${1:-}" in
-    -h|--help) usage; exit 0 ;;
-    --status)  status_only=1; shift ;;
-    --no-pr)   open_pr=0; shift ;;
+    -h|--help)  usage; exit 0 ;;
+    --status)   status_only=1; shift ;;
+    --no-pr)    open_pr=0 do_merge=0; shift ;;
+    --no-merge) do_merge=0; shift ;;
     -*)        printf '%sUnknown option: %s%s  (see --help)\n' "$R" "$1" "$X" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then
@@ -96,6 +111,37 @@ dependabot_prs() {
         --json number,title --jq '.[] | "\(.number)\t\(.title)"' 2>/dev/null)
 }
 
+# The flags of the first `uv sync` in a project's CI workflow, so the local venv
+# matches the one CI tests (mail-triage needs --all-extras, for one).
+sync_flags() {
+    local repo file
+    repo="$(repo_of "$1")"
+    file="${repo:-$1}/.github/workflows/tests.yml"
+    [[ -f "$file" ]] || return 0
+    grep -m1 -oE 'uv sync( +--?[A-Za-z0-9][-A-Za-z0-9=]*)*' "$file" | sed 's/^uv sync *//'
+}
+
+# uv sync in a project, with its CI flags and any extra arguments.
+sync() {
+    local dir="$1" flags=()
+    shift
+    read -ra flags <<<"$(sync_flags "$dir")"
+    (cd "$dir" && uv sync ${flags[@]+"${flags[@]}"} "$@")
+}
+
+# Run a project's tests into a log: 0 passed, 1 failed, 2 there are no tests.
+run_tests() {
+    [[ -d "$1/tests" ]] || return 2
+    { sync "$1" -q && (cd "$1" && uv run pytest -q); } >"$2" 2>&1 || return 1
+}
+
+# The last line of pytest's report ("158 passed in 3.2s"), without its rule.
+pytest_result() { grep -v '^\s*$' "$1" | tail -1 | sed -E 's/^=+ *//; s/ *=+$//'; }
+
+# A status line that is rewritten in place on a terminal and absent otherwise.
+status_line() { [[ -t 1 ]] && printf '\r\033[K  %s%s%s' "$D" "$1" "$X"; return 0; }
+clear_status() { [[ -t 1 ]] && printf '\r\033[K'; return 0; }
+
 display() { local n="${1#"$root"/}"; [[ "$1" == "$root" ]] && n="$(basename "$root")"; printf '%s' "$n"; }
 
 # ---------------------------------------------------------------- status mode
@@ -110,10 +156,10 @@ if (( status_only )); then
     done
 
     printf '%s' "$B"
-    printf '%-*s  %-22s  %-12s  %-12s  %s' "$width" "Project" "Lockfile" "Venv" "Dependabot" "Git"
+    printf '%-*s  %-22s  %-12s  %-24s  %-12s  %s' "$width" "Project" "Lockfile" "Venv" "uvup round" "Dependabot" "Git"
     printf '%s\n' "$X"
 
-    attention=0 to_pull=0
+    attention=0 to_pull=0 stuck=0
     for dir in "${projects[@]}"; do
         name="$(display "$dir")"
         repo="$(repo_of "$dir")"
@@ -151,11 +197,42 @@ if (( status_only )); then
         # Venv: does the environment match the lockfile?
         if [[ ! -d "$dir/.venv" ]]; then
             venv_c=$D venv_t="no venv"
-        elif (cd "$dir" && uv sync --check >/dev/null 2>&1); then
+        elif sync "$dir" --check >/dev/null 2>&1; then
             venv_c=$G venv_t="in sync"
         else
             venv_c=$Y venv_t="out of sync"
             attention=1
+        fi
+
+        # uvup round: how far the last run of this script got in this repository.
+        # A local uvup branch committed "not pushed" means its tests failed; an
+        # open pull request is waiting on, or failed, its checks; otherwise the
+        # last one merged.
+        if [[ -z "$repo" ]]; then
+            up_c=$D up_t="-"
+        elif [[ "$(git -C "$repo" log -1 --format=%s "refs/heads/$PR_BRANCH" 2>/dev/null)" == *"not pushed"* ]]; then
+            up_c=$R up_t="tests failed, local only"
+            stuck=1
+        elif (( ! have_gh )); then
+            up_c=$D up_t="no gh"
+        elif num="$(cd "$repo" && gh pr list --head "$PR_BRANCH" --state open \
+                      --json number --jq '.[0].number // empty' 2>/dev/null)" && [[ -n "$num" ]]; then
+            buckets="$(cd "$repo" && gh pr checks "$num" --json bucket --jq '.[].bucket' 2>/dev/null)"
+            if grep -qE '^(fail|cancel)$' <<<"$buckets"; then
+                up_c=$R up_t="#$num checks failed"
+                stuck=1
+            elif [[ -z "$buckets" ]] || grep -q '^pending$' <<<"$buckets"; then
+                up_c=$Y up_t="#$num checks running"
+            else
+                up_c=$Y up_t="#$num green, not merged"
+            fi
+            attention=1
+        elif last="$(cd "$repo" && gh pr list --head "$PR_BRANCH" --state merged --limit 1 \
+                       --json number,mergedAt --jq '.[0] // empty | "#\(.number) \(.mergedAt[:10])"' 2>/dev/null)" \
+             && [[ -n "$last" ]]; then
+            up_c=$G up_t="merged ${last% *}, $(date -j -f %Y-%m-%d "${last#* }" '+%-d %b' 2>/dev/null || echo "${last#* }")"
+        else
+            up_c=$D up_t="none yet"
         fi
 
         # Dependabot: pull requests waiting on the current branch.
@@ -196,6 +273,7 @@ if (( status_only )); then
         cell "" "$width" "$name"; printf '  '
         cell "$lock_c" 22 "$lock_t"; printf '  '
         cell "$venv_c" 12 "$venv_t"; printf '  '
+        cell "$up_c" 24 "$up_t"; printf '  '
         cell "$dpb_c" 12 "$dpb_t"; printf '  '
         printf '%s%s%s\n' "$git_c" "$git_t" "$X"
     done
@@ -204,11 +282,14 @@ if (( status_only )); then
     if (( to_pull )); then
         printf '%sSome projects are behind GitHub:%s git pull in each first, then check again.\n' "$Y" "$X"
     fi
+    if (( stuck )); then
+        printf '%sSome uvup rounds are stuck%s (tests or checks failed): these need help.\n' "$R" "$X"
+    fi
     if (( attention )); then
         printf '%sSome projects need attention:%s run uvup-all.sh to upgrade and open pull requests;\n' "$Y" "$X"
         printf 'review any Dependabot pull requests on GitHub.\n'
     fi
-    (( attention || to_pull )) && exit 1
+    (( attention || to_pull || stuck )) && exit 1
     printf '%sAll %d projects are up to date, in sync, committed, with no Dependabot PRs.%s\n' "$G" "${#projects[@]}" "$X"
     exit 0
 fi
@@ -225,10 +306,27 @@ for dir in "${projects[@]}"; do
     (( seen )) || units+=("$unit")
 done
 
+# The projects inside one unit.
+members_of() {
+    local dir u
+    for dir in "${projects[@]}"; do
+        u="$(repo_of "$dir")"
+        [[ "${u:-$dir}" == "$1" ]] && printf '%s\n' "$dir"
+    done
+}
+
+# Each member back in step with the lockfile now checked out.
+resync() {
+    local dir
+    while IFS= read -r dir; do sync "$dir" -q; done < <(members_of "$1")
+}
+
 work="$(mktemp -d -t uvup)"
-summary=()
+summary=() help=() merged=() opened=()
 failed=0 upgraded=0 current=0 prs=0 dpb=0
 note() { summary+=("$1"); }
+# Something only a person can sort out: a headline, then indented detail lines.
+needs_help() { help+=("$(printf '%s%s%s' "$R" "$1" "$X"; shift; printf '\n      %s' "$@")"); failed=1; }
 sep=''
 
 for unit in "${units[@]}"; do
@@ -243,10 +341,7 @@ for unit in "${units[@]}"; do
     fi
 
     members=()
-    for dir in "${projects[@]}"; do
-        u="$(repo_of "$dir")"
-        [[ "${u:-$dir}" == "$unit" ]] && members+=("$dir")
-    done
+    while IFS= read -r dir; do members+=("$dir"); done < <(members_of "$unit")
     is_repo=0
     [[ "$(repo_of "$unit")" == "$unit" ]] && is_repo=1
 
@@ -278,13 +373,13 @@ for unit in "${units[@]}"; do
     fi
 
     # Upgrade each project, keeping uv's account of what changed.
-    changes="" unit_failed=0
+    changes="" unit_failed=0 changed_dirs=()
     for dir in "${members[@]}"; do
         (( ${#members[@]} > 1 )) && printf '%s-- %s%s\n' "$D" "$(display "$dir")" "$X"
         log="$work/$(basename "$dir").log"
-        if ! (cd "$dir" && uv lock --upgrade 2>&1 | tee "$log" && uv sync); then
-            note "${R}$(display "$dir"): upgrade failed${X}"
-            unit_failed=1 failed=1
+        if ! (cd "$dir" && uv lock --upgrade 2>&1 | tee "$log") || ! sync "$dir"; then
+            needs_help "$(display "$dir"): the upgrade failed" "see the uv output above"
+            unit_failed=1
             continue
         fi
         changed="$(grep -E '^(Updated|Added|Removed) ' "$log")"
@@ -292,6 +387,7 @@ for unit in "${units[@]}"; do
             n=$(grep -c . <<<"$changed")
             note "${G}$(display "$dir"): $n package$([[ $n == 1 ]] || echo s) changed${X}"
             upgraded=$((upgraded + 1))
+            changed_dirs+=("$dir")
             if (( ${#members[@]} > 1 )); then
                 prefix="$(display "$dir"): "
                 changed="$(while IFS= read -r line; do printf '%s%s\n' "$prefix" "$line"; done <<<"$changed")"
@@ -301,6 +397,30 @@ for unit in "${units[@]}"; do
             current=$((current + 1))
         fi
     done
+
+    # Test every project whose lockfile changed, before anything is committed.
+    tests_failed=0
+    if (( ! unit_failed )); then
+        for dir in "${changed_dirs[@]}"; do
+            tlog="$work/$(basename "$dir").tests.log"
+            label="$(display "$dir")"
+            status_line "Testing $label: running pytest"
+            run_tests "$dir" "$tlog"
+            rc=$?
+            clear_status
+            case $rc in
+                0)  printf 'Testing %s%s%s  %s✓ %s%s\n' "$C" "$label" "$X" "$G" "$(pytest_result "$tlog")" "$X" ;;
+                2)  printf 'Testing %s%s%s  %s✗ no tests/ folder%s\n' "$C" "$label" "$X" "$R" "$X"
+                    needs_help "$label: has no tests, so its upgrade cannot be checked" \
+                        "add a tests/ folder and .github/workflows/tests.yml (copy one from a sibling repo)"
+                    tests_failed=1 ;;
+                *)  printf 'Testing %s%s%s  %s✗ %s%s\n' "$C" "$label" "$X" "$R" "$(pytest_result "$tlog")" "$X"
+                    tail -n 15 "$tlog" | sed "s/^/    ${D}/; s/\$/${X}/"
+                    needs_help "$label: tests failed on the upgraded lockfile" "full log: $tlog"
+                    tests_failed=1 ;;
+            esac
+        done
+    fi
 
     # Report Dependabot pull requests; they are never merged from here.
     if (( is_repo )); then
@@ -319,55 +439,171 @@ for unit in "${units[@]}"; do
     fi
 
     # Commit uv.lock on the pull-request branch, rebuilt from the default branch.
-    printf 'Committing uv.lock on %s%s%s and pushing.\n' "$C" "$PR_BRANCH" "$X"
     msg="Upgrade uv.lock"$'\n\n'"$(sed '/^$/d; s/^/    /' <<<"$changes")"
+    if (( tests_failed )); then
+        printf 'Committing uv.lock on %s%s%s locally; %snot pushed%s, as the tests failed.\n' \
+            "$C" "$PR_BRANCH" "$X" "$Y" "$X"
+        msg="Upgrade uv.lock (tests fail; not pushed)"$'\n\n'"$(sed '/^$/d; s/^/    /' <<<"$changes")"
+    else
+        printf 'Committing uv.lock on %s%s%s and pushing.\n' "$C" "$PR_BRANCH" "$X"
+    fi
     git -C "$unit" fetch -q --prune origin 2>/dev/null
     if ! git -C "$unit" switch -q -C "$PR_BRANCH"; then
-        note "${R}$name: could not make the branch $PR_BRANCH; uv.lock left uncommitted on $default${X}"
-        failed=1; continue
+        needs_help "$name: could not make the branch $PR_BRANCH" "uv.lock is left uncommitted on $default"
+        continue
     fi
     git -C "$unit" add -A -- '*uv.lock'
     if ! git -C "$unit" commit -q -m "$msg"; then
-        note "${R}$name: commit failed (is 1Password locked?); uv.lock left staged on $PR_BRANCH${X}"
-        failed=1; continue
+        needs_help "$name: the commit failed (is 1Password locked?)" "uv.lock is left staged on $PR_BRANCH"
+        continue
     fi
+
+    if (( tests_failed )); then
+        if git -C "$unit" switch -q "$default"; then
+            resync "$unit"
+            help[${#help[@]}-1]+="$(printf '\n      %s' "to investigate: cd $unit && git switch $PR_BRANCH")"
+        else
+            note "${Y}$name: left on the branch $PR_BRANCH${X}"
+        fi
+        continue
+    fi
+
     if ! git -C "$unit" push -q --force-with-lease -u origin "$PR_BRANCH"; then
-        note "${R}$name: push failed; the commit is on the local branch $PR_BRANCH${X}"
-        failed=1; continue
+        needs_help "$name: the push failed" "the commit is on the local branch $PR_BRANCH"
+        continue
     fi
 
     body="$(sed '/^$/d; s/^/- /' <<<"$changes")"
-    body+=$'\n\n'"Opened by uvup-all.sh. CI runs the tests; merge once the checks pass."
+    body+=$'\n\n'"Opened by uvup-all.sh after the tests passed locally. It merges this once every check is green."
     existing="$(cd "$unit" && gh pr list --base "$default" --head "$PR_BRANCH" --state open --json url --jq '.[0].url')"
     if [[ -n "$existing" ]]; then
         (cd "$unit" && gh pr comment "$existing" --body "Replaced with a fresh upgrade:"$'\n\n'"$body" >/dev/null)
         note "${G}$name: pull request updated, $existing${X}"
+        opened+=("$unit"$'\t'"$existing")
         prs=$((prs + 1))
     elif url="$(cd "$unit" && gh pr create --base "$default" --head "$PR_BRANCH" \
                  --title "Upgrade uv.lock" --body "$body")"; then
         note "${G}$name: pull request opened, $url${X}"
+        opened+=("$unit"$'\t'"$url")
         prs=$((prs + 1))
     else
-        note "${R}$name: pushed $PR_BRANCH, but could not open the pull request${X}"
-        failed=1
+        needs_help "$name: pushed $PR_BRANCH, but could not open the pull request" \
+            "open it on GitHub, or run uvup-all.sh again"
     fi
 
     # Back to the default branch, with the venv matching its lockfile again.
     if git -C "$unit" switch -q "$default"; then
-        for dir in "${members[@]}"; do (cd "$dir" && uv sync -q); done
+        resync "$unit"
     else
         note "${Y}$name: left on the branch $PR_BRANCH${X}"
     fi
 done
 
+# ----------------------------------------------------------------- merge pass
+# Every pull request is open by now, so CI has been running in all of them at
+# once; take each in turn, wait for its checks, and merge it if all pass.
+
+# Poll a pull request's checks: 0 all passed, 1 one failed, 2 timed out.
+# "All passed" must hold on two polls in a row, as some checks (CodeQL, the
+# vendor apps) register a little after the others. Sets bad_checks.
+wait_for_checks() {
+    local dir="$1" url="$2" start=$SECONDS out pass pend bad green=0
+    bad_checks=""
+    while :; do
+        out="$(cd "$dir" && gh pr checks "$url" --json bucket,name \
+                 --jq '.[] | "\(.bucket)\t\(.name)"' 2>/dev/null)"
+        pass=$(grep -cE $'^(pass|skipping)\t' <<<"$out")
+        pend=$(grep -cE $'^pending\t' <<<"$out")
+        bad="$(grep -E $'^(fail|cancel)\t' <<<"$out" | cut -f2)"
+        if [[ -n "$bad" ]]; then
+            clear_status
+            bad_checks="$(paste -sd, - <<<"$bad" | sed 's/,/, /g')"
+            return 1
+        fi
+        if (( pass > 0 && pend == 0 )); then
+            green=$((green + 1))
+            (( green >= 2 )) && { clear_status; return 0; }
+        else
+            green=0
+        fi
+        if (( SECONDS - start >= CHECK_TIMEOUT )); then
+            clear_status
+            return 2
+        fi
+        status_line "$(printf '%s: checks %d passed, %d pending  %dm%02ds' "$(display "$dir")" \
+            "$pass" "$pend" $(((SECONDS - start) / 60)) $(((SECONDS - start) % 60)))"
+        sleep "$CHECK_INTERVAL"
+    done
+}
+
+# Squash-merge, retrying while the rulesets are still evaluating (a merge
+# straight after the checks can be refused). Sets merge_error.
+merge_pr() {
+    local dir="$1" url="$2" wait err=""
+    merge_error=""
+    for wait in 0 $MERGE_WAITS; do
+        if (( wait )); then
+            status_line "$(display "$dir"): merge refused, trying again in ${wait}s"
+            sleep "$wait"
+            clear_status
+        fi
+        err="$(cd "$dir" && gh pr merge "$url" --squash --delete-branch 2>&1)" && return 0
+    done
+    merge_error="$(grep -v '^\s*$' <<<"$err" | tail -1)"
+    return 1
+}
+
+if (( do_merge && ${#opened[@]} )); then
+    printf '\n%s==> Merging%s\n' "$B" "$X"
+    for entry in "${opened[@]}"; do
+        unit="${entry%%$'\t'*}" url="${entry#*$'\t'}"
+        name="$(display "$unit")"
+        wait_for_checks "$unit" "$url"
+        case $? in
+            0)  if merge_pr "$unit" "$url"; then
+                    git -C "$unit" pull -q --ff-only && resync "$unit"
+                    printf '%s%s%s  %s✓ merged%s\n' "$C" "$name" "$X" "$G" "$X"
+                    merged+=("$name: $url")
+                else
+                    printf '%s%s%s  %s✗ merge refused%s\n' "$C" "$name" "$X" "$R" "$X"
+                    needs_help "$name: the checks passed, but GitHub refused the merge" \
+                        "${merge_error:-no reason given}" "$url"
+                fi ;;
+            1)  printf '%s%s%s  %s✗ checks failed: %s%s\n' "$C" "$name" "$X" "$R" "$bad_checks" "$X"
+                needs_help "$name: checks failed: $bad_checks" "$url" ;;
+            *)  printf '%s%s%s  %s✗ checks still pending after %d minutes%s\n' \
+                    "$C" "$name" "$X" "$Y" $((CHECK_TIMEOUT / 60)) "$X"
+                needs_help "$name: checks were still pending after $((CHECK_TIMEOUT / 60)) minutes" \
+                    "merge it by hand once they pass: $url" ;;
+        esac
+    done
+fi
+
+# -------------------------------------------------------------------- summary
 printf '\n%sSummary%s\n' "$B" "$X"
 (( ${#summary[@]} )) && printf '  %s\n' "${summary[@]}"
 printf '  %s%d upgraded, %d already up to date' "$D" "$upgraded" "$current"
 (( open_pr )) && printf ', %d pull request%s opened or updated' "$prs" "$([[ $prs == 1 ]] || echo s)"
+(( do_merge )) && printf ', %d merged' "${#merged[@]}"
 (( have_gh )) && printf ', %d Dependabot pull request%s open' "$dpb" "$([[ $dpb == 1 ]] || echo s)"
-printf '%s\n\n' "$X"
+printf '%s\n' "$X"
+
+if (( ${#merged[@]} )); then
+    printf '\n%sMerged%s %s(main pulled, venv synced)%s\n' "$B" "$X" "$D" "$X"
+    printf '  %s✓%s %s\n' "$G" "$X" "${merged[@]}"
+fi
+if (( ${#help[@]} )); then
+    printf '\n%s%sNeeds help%s\n' "$B" "$R" "$X"
+    printf '  %s✗%s %s\n' "$R" "$X" "${help[@]}"
+fi
+printf '\n'
+
 (( dpb )) && printf 'Review the Dependabot pull requests on GitHub; they are not merged from here.\n'
-if (( open_pr && prs )); then
+if (( ${#help[@]} )); then
+    printf 'Something above needs a person: ask for help with the items under Needs help.\n'
+elif (( do_merge && ${#merged[@]} )); then
+    printf 'Everything upgraded is tested, merged and pulled.\n'
+elif (( open_pr && prs )); then
     printf 'Merge each pull request once its checks pass, then pull. The venvs are back\n'
     printf 'on the default branch'"'"'s lockfile until then.\n'
 elif (( open_pr )); then
