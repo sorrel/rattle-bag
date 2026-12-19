@@ -7,6 +7,9 @@
 # run_parallel, which ShellCheck cannot follow.
 # shellcheck disable=SC2329
 
+# The whole script is one { ... } block, so bash reads all of it before
+# running any: editing the file while a run is going cannot derail that run.
+{
 set -uo pipefail
 
 # Colour only on a terminal; piped output stays plain.
@@ -128,10 +131,27 @@ dependabot_prs() {
 # "name version" for each package in the uv.lock of a project folder (relative
 # to its repository, "" for the top) at a git ref; nothing if there is none.
 lock_versions() {
-    git -C "$1" show "$2:${3:+$3/}uv.lock" 2>/dev/null | awk '
+    { if [[ -n "$2" ]]; then git -C "$1" show "$2:${3:+$3/}uv.lock"; else cat "$1/uv.lock"; fi; } 2>/dev/null | awk '
         /^\[\[package\]\]/ { p = 1; n = ""; next }
         p && /^name = /    { n = $3; gsub(/"/, "", n); next }
         p && /^version = / { v = $3; gsub(/"/, "", v); print n, v; p = 0 }'
+}
+
+# A project's uv.lock against the one committed at HEAD, as uv's own lines
+# ("Updated pkg vA -> vB", "Added pkg vB", "Removed pkg vA"), sorted by name.
+# Measured against HEAD, so a uv.lock already upgraded by an interrupted run
+# still counts as changed, and gets tested and described.
+lock_changes() {
+    local repo rel
+    repo="$(repo_of "$1")" rel="${1#"$repo"}" rel="${rel#/}"
+    awk 'NR == FNR { if ($1 != "") o[$1] = $2; next }
+         $1 != ""  { n[$1] = $2 }
+         END {
+             for (k in n) if (!(k in o)) print "Added " k " v" n[k]
+                          else if (o[k] != n[k]) print "Updated " k " v" o[k] " -> v" n[k]
+             for (k in o) if (!(k in n)) print "Removed " k " v" o[k]
+         }' <(lock_versions "$repo" HEAD "$rel"; echo) \
+            <(lock_versions "$1" "" "" 2>/dev/null; echo) | sort -k2
 }
 
 # Is version $1 the same as or newer than version $2?
@@ -186,7 +206,8 @@ sync() {
 # Run a project's tests into a log: 0 passed, 1 failed, 2 there are no tests.
 run_tests() {
     [[ -d "$1/tests" ]] || return 2
-    { sync "$1" -q && (cd "$1" && uv run pytest -q); } >"$2" 2>&1 || return 1
+    # A wide COLUMNS keeps pytest from cutting its one-line failure reasons short.
+    { sync "$1" -q && (cd "$1" && COLUMNS=160 uv run pytest -q); } >"$2" 2>&1 || return 1
 }
 
 # The last line of pytest's report ("158 passed in 3.2s"), without its rule.
@@ -451,8 +472,9 @@ work="$(mktemp -d -t uvup)"
 summary=() help=() merged=() opened=()
 failed=0 upgraded=0 current=0 prs=0 dpb=0
 note() { summary+=("$1"); }
-# Something only a person can sort out: a headline, then indented detail lines.
-needs_help() { help+=("$(printf '%s%s%s' "$R" "$1" "$X"; shift; printf '\n      %s' "$@")"); failed=1; }
+# Something only a person can sort out: "name: headline", then detail lines.
+# Kept plain, tab-separated; laid out and coloured at the end.
+needs_help() { local IFS=$'\t'; help+=("$*"); failed=1; }
 # A heading for each of the four passes.
 # (The first follows the script's own opening blank line.)
 phase() { (( $1 > 1 )) && printf '\n'; printf '%s%s%s  %s%s\n' "$B$C" "$1" "$X$B" "$2" "$X"; }
@@ -522,7 +544,9 @@ upgrade_unit() {
                 no_pr="detached HEAD, not on $default"
             elif [[ "$branch" != "$default" ]]; then
                 no_pr="on $branch, not $default"
-            elif [[ -n "$(git -C "$unit" status --porcelain)" ]]; then
+            # A uv.lock left changed by an earlier, interrupted run does not
+            # count: it is upgraded again here and committed like any other.
+            elif [[ -n "$(git -C "$unit" status --porcelain -- . ':!*uv.lock')" ]]; then
                 no_pr="uncommitted changes"
             elif ! git -C "$unit" pull -q --ff-only; then
                 no_pr="pull failed"
@@ -530,17 +554,20 @@ upgrade_unit() {
                 pr_ok=1
             fi
         fi
-        (( pr_ok )) || printf '%sNo pull request here: %s. Upgrading only.%s\n' "$Y" "$no_pr" "$X"
     fi
 
     for dir in "${members[@]}"; do
-        (( ${#members[@]} > 1 )) && printf '%s-- %s%s\n' "$D" "$(display "$dir")" "$X"
+        (( ${#members[@]} > 1 )) && printf -- '-- %s\n' "$(display "$dir")"
         log="$work/lock.$(basename "$dir").log"
         if ! (cd "$dir" && uv lock --upgrade 2>&1 | tee "$log") || ! sync "$dir"; then
             fails+="$dir"$'\n' ufail=1
             continue
         fi
-        changed="$(grep -E '^(Updated|Added|Removed) ' "$log")"
+        if [[ -n "$(repo_of "$dir")" ]]; then
+            changed="$(lock_changes "$dir")"
+        else
+            changed="$(grep -E '^(Updated|Added|Removed) ' "$log")"
+        fi
         n=0
         [[ -n "$changed" ]] && n=$(grep -c . <<<"$changed")
         counts+="$dir"$'\t'"$n"$'\n'
@@ -565,18 +592,44 @@ for i in "${!units[@]}"; do
 done
 run_parallel upgrade_unit "$JOBS" "Upgrading" ${todo[@]+"${todo[@]}"}
 
+# uv's own "Updated pkg vA -> vB" lines (each maybe led by "project: "), as a
+# small table under the repository's line: names aligned, old version dim,
+# new one green. Widths are measured on the plain text, colour added after.
+package_table() {
+    local line kind pkg old new pw=0 ow=0 rows=()
+    while IFS= read -r line; do
+        line="$(sed -E 's/^.*: (Updated|Added|Removed) /\1 /' <<<"$line")"
+        read -r kind pkg old _ new <<<"$line"
+        [[ -n "$pkg" ]] || continue
+        old="${old#v}" new="${new#v}"
+        rows+=("$kind"$'\t'"$pkg"$'\t'"$old"$'\t'"$new")
+        (( ${#pkg} > pw )) && pw=${#pkg}
+        (( ${#old} > ow )) && ow=${#old}
+    done <<<"$1"
+    for line in ${rows[@]+"${rows[@]}"}; do
+        IFS=$'\t' read -r kind pkg old new <<<"$line"
+        printf '  %-*s    %-*s  ' "$nw" "" "$pw" "$pkg"
+        case $kind in
+            Updated) printf '%s%*s  →%s  %s%s%s\n' "$D" "$ow" "$old" "$X" "$G" "$new" "$X" ;;
+            Added)   printf '%s%*s   %s  %s%s added%s\n' "$D" "$ow" "" "$X" "$G" "$old" "$X" ;;
+            *)       printf '%s%*s  →  removed%s\n' "$D" "$ow" "$old" "$X" ;;
+        esac
+    done
+    return 0
+}
+
 for i in "${!units[@]}"; do
     unit="${units[$i]}" name="$(display "${units[$i]}")"
-    printf '%s==> %s%s\n' "$B" "$name" "$X"
     st_pr_ok[i]=0 st_default[i]="" st_no_pr[i]="" st_changes[i]="" st_changed[i]="" st_ufail[i]=0 st_tfail[i]=0
+    label_cell "$name"
     if (( st_skip[i] )); then
-        printf '%sA published mirror: left alone.%s\n' "$D" "$X"
-        note "${D}$name: skipped, a published mirror of $name-private${X}"
+        printf '%spublished mirror, left alone%s\n' "$D" "$X"
         continue
     fi
-    cat "$work/upgrade_unit.$i.out"
     if [[ ! -f "$work/upgrade_unit.$i.vars" ]]; then
-        needs_help "$name: the upgrade stopped part way" "see the output above"
+        printf '%s✗ stopped part way%s\n' "$R" "$X"
+        tail -n 8 "$work/upgrade_unit.$i.out" | sed "s/^/      ${D}/; s/\$/${X}/"
+        needs_help "$name: the upgrade stopped part way" "see the uv output above"
         st_ufail[i]=1
         continue
     fi
@@ -584,18 +637,28 @@ for i in "${!units[@]}"; do
     source "$work/upgrade_unit.$i.vars"
     st_pr_ok[i]=$pr_ok st_default[i]="$default" st_no_pr[i]="$no_pr" st_changes[i]="$changes"
     st_changed[i]="$changed_dirs" st_ufail[i]=$ufail
+
+    total=0
     while IFS=$'\t' read -r dir n; do
         [[ -n "$dir" ]] || continue
-        if (( n )); then
-            note "${G}$(display "$dir"): $n package$([[ $n == 1 ]] || echo s) changed${X}"
-            upgraded=$((upgraded + 1))
-        else
-            current=$((current + 1))
-        fi
+        total=$((total + n))
+        if (( n )); then upgraded=$((upgraded + 1)); else current=$((current + 1)); fi
     done <<<"$counts"
-    while IFS= read -r dir; do
-        [[ -n "$dir" ]] && needs_help "$(display "$dir"): the upgrade failed" "see the uv output above"
-    done <<<"$fails"
+    aside=""
+    [[ -n "$no_pr" ]] && aside="  ${Y}no pull request: $no_pr${X}"
+    if (( ufail )); then
+        printf '%s✗ upgrade failed%s%s\n' "$R" "$X" "$aside"
+        grep -vE '^(Resolved|Checked|Prepared|Audited) ' "$work/upgrade_unit.$i.out" | tail -n 8 \
+            | sed "s/^/      ${D}/; s/\$/${X}/"
+        while IFS= read -r dir; do
+            [[ -n "$dir" ]] && needs_help "$(display "$dir"): the upgrade failed" "see the uv output above"
+        done <<<"$fails"
+    elif (( total )); then
+        printf '%s✓ %d package%s upgraded%s%s\n' "$G" "$total" "$([[ $total == 1 ]] || echo s)" "$X" "$aside"
+        package_table "$changes"
+    else
+        printf '%sup to date%s%s\n' "$D" "$X" "$aside"
+    fi
     # Dependabot pull requests are reported; they are never merged from here.
     while IFS=$'\t' read -r num _ _ title; do
         [[ -n "$num" ]] && note "${Y}$name: Dependabot #$num open: $title${X}" && dpb=$((dpb + 1))
@@ -613,6 +676,20 @@ for i in "${!units[@]}"; do
 done
 test_one() { run_tests "${t_dir[$1]}" "$work/test.$1.log"; }
 
+# What failed, from a pytest log: its one-line "FAILED test - reason" summaries
+# (at most 8), or failing those (a collection or sync error) the last lines
+# that are not rules or progress dots. Dim, under the repository's result.
+failures() {
+    local lines n pad
+    pad="$(printf '%*s' $((nw + 6)) '')"
+    lines="$(grep -E '^(FAILED|ERROR) ' "$1" | sed -E 's/^(FAILED|ERROR) //')"
+    [[ -n "$lines" ]] || lines="$(grep -vE '^[[:space:]]*$|^[=_-]{3,}|^[.FEsx]+ *(\[ *[0-9]+%\])?$' "$1" | tail -n 6)"
+    n=$(grep -c . <<<"$lines")
+    head -n 8 <<<"$lines" | while IFS= read -r line; do printf '%s%s%s%s\n' "$pad" "$D" "$line" "$X"; done
+    (( n > 8 )) && printf '%s%s… and %d more%s\n' "$pad" "$D" $((n - 8)) "$X"
+    return 0
+}
+
 phase 2 "Test"
 run_parallel test_one "$JOBS" "Testing" ${t_dir[@]+"${!t_dir[@]}"}
 for k in ${t_dir[@]+"${!t_dir[@]}"}; do
@@ -626,7 +703,7 @@ for k in ${t_dir[@]+"${!t_dir[@]}"}; do
                 "add a tests/ folder and .github/workflows/tests.yml (copy one from a sibling repo)"
             st_tfail[i]=1 ;;
         *)  printf '%s✗ %s%s\n' "$R" "$(pytest_result "$tlog")" "$X"
-            tail -n 15 "$tlog" | sed "s/^/      ${D}/; s/\$/${X}/"
+            failures "$tlog"
             needs_help "$label: tests failed on the upgraded lockfile" "full log: $tlog"
             st_tfail[i]=1 ;;
     esac
@@ -672,10 +749,10 @@ for i in "${!units[@]}"; do
     fi
 
     if (( st_tfail[i] )); then
-        printf '%scommitted on %s locally, not pushed: the tests failed%s\n' "$Y" "$PR_BRANCH" "$X"
+        printf '%s✗ not pushed, the tests failed%s  %skept on the local %s branch%s\n' "$Y" "$X" "$D" "$PR_BRANCH" "$X"
         if git -C "$unit" switch -q "$default"; then
             resync "$unit"
-            help[${#help[@]}-1]+="$(printf '\n      %s' "to investigate: cd $unit && git switch $PR_BRANCH")"
+            help[${#help[@]}-1]+=$'\t'"to investigate: cd $unit && git switch $PR_BRANCH"
         else
             note "${Y}$name: left on the branch $PR_BRANCH${X}"
         fi
@@ -695,13 +772,11 @@ for i in "${!units[@]}"; do
         (cd "$unit" && gh pr edit "$existing" --body "$body" >/dev/null \
             && gh pr comment "$existing" --body "Replaced with a fresh upgrade:"$'\n\n'"$body" >/dev/null)
         printf '%s✓ pushed, pull request updated%s  %s%s%s\n' "$G" "$X" "$D" "$existing" "$X"
-        note "${G}$name: pull request updated, $existing${X}"
         opened+=("$unit"$'\t'"$existing")
         prs=$((prs + 1))
     elif url="$(cd "$unit" && gh pr create --base "$default" --head "$PR_BRANCH" \
                  --title "Upgrade uv.lock" --body "$body")"; then
         printf '%s✓ pushed, pull request opened%s  %s%s%s\n' "$G" "$X" "$D" "$url" "$X"
-        note "${G}$name: pull request opened, $url${X}"
         opened+=("$unit"$'\t'"$url")
         prs=$((prs + 1))
     else
@@ -827,21 +902,32 @@ if (( do_merge && ${#opened[@]} )); then
 fi
 
 # -------------------------------------------------------------------- summary
-printf '\n%sSummary%s\n' "$B" "$X"
+# One line of totals, then anything noted along the way, then Needs help laid
+# out like the passes: the name in the same column, details under the text.
+tally() { local c="$1"; (( $2 )) || c="$D"; printf '%s%d%s %s' "$c" "$2" "$X" "$3"; }
+parts=("$(tally "$G" "$upgraded" "upgraded")" "$(tally "$D" "$current" "up to date")")
+(( open_pr )) && parts+=("$(tally "$C" "$prs" "pull request$([[ $prs == 1 ]] || echo s)")")
+(( do_merge )) && parts+=("$(tally "$G" "${#merged[@]}" "merged")")
+(( have_gh )) && parts+=("$(tally "$Y" "$dpb" "Dependabot open")")
+(( ${#help[@]} )) && parts+=("$(tally "$R" "${#help[@]}" "need help")")
+printf '\n%sSummary%s  ' "$B" "$X"
+sep=""
+for part in "${parts[@]}"; do printf '%s%s' "$sep" "$part"; sep="  ${D}·${X}  "; done
+printf '\n'
 (( ${#summary[@]} )) && printf '  %s\n' "${summary[@]}"
-printf '  %s%d upgraded, %d already up to date' "$D" "$upgraded" "$current"
-(( open_pr )) && printf ', %d pull request%s opened or updated' "$prs" "$([[ $prs == 1 ]] || echo s)"
-(( do_merge )) && printf ', %d merged' "${#merged[@]}"
-(( have_gh )) && printf ', %d Dependabot pull request%s open' "$dpb" "$([[ $dpb == 1 ]] || echo s)"
-printf '%s\n' "$X"
 
-if (( ${#merged[@]} )); then
-    printf '\n%sMerged%s %s(main pulled, venv synced)%s\n' "$B" "$X" "$D" "$X"
-    for entry in "${merged[@]}"; do printf '  %s✓%s %s\n' "$G" "$X" "$entry"; done
-fi
 if (( ${#help[@]} )); then
     printf '\n%s%sNeeds help%s\n' "$B" "$R" "$X"
-    for entry in "${help[@]}"; do printf '  %s✗%s %s\n' "$R" "$X" "$entry"; done
+    for entry in "${help[@]}"; do
+        IFS=$'\t' read -ra bits <<<"$entry"
+        what="${bits[0]#*: }" who="${bits[0]%%: *}"
+        [[ "$who" == "${bits[0]}" ]] && who="" what="${bits[0]}"
+        label_cell "$who"
+        printf '%s✗ %s%s\n' "$R" "$what" "$X"
+        for detail in "${bits[@]:1}"; do
+            printf '  %*s    %s%s%s\n' "$nw" "" "$D" "$detail" "$X"
+        done
+    done
 fi
 printf '\n'
 
@@ -860,3 +946,4 @@ else
     printf 'commit and push uv.lock yourself. Check with: uvup-all.sh --status\n'
 fi
 exit "$failed"
+}
