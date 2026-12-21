@@ -28,6 +28,8 @@ PR_BRANCH="uvup"
 CHECK_INTERVAL="${UVUP_CHECK_INTERVAL:-20}"
 CHECK_TIMEOUT="${UVUP_CHECK_TIMEOUT:-1800}"
 MERGE_WAITS="${UVUP_MERGE_WAITS:-30 60 120}"
+# The waits between attempts to read a pull request from GitHub.
+API_WAITS="${UVUP_API_WAITS:-2 5 15}"
 
 # How many repositories to upgrade or test at once: one per CPU core.
 JOBS="${UVUP_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
@@ -40,7 +42,8 @@ ${B}USAGE${X}
   uvup-all.sh ${C}[option]${X} ${C}[folder]${X}     ${D}folder defaults to the one holding rattle-bag/${X}
 
 ${B}OPTIONS${X}
-  ${C}(none)${X}       upgrade and test; open a pull request, merge it when green
+  ${C}(none)${X}       upgrade and test; open a pull request, merge it when green,
+               then merge Dependabot's green ones
   ${C}--no-merge${X}   as above, but stop once the pull requests are open
   ${C}--status${X}     report only: upgrades waiting (and whether the open pull request
                has them), venv, how far uvup got, comments to answer, whether
@@ -57,7 +60,9 @@ ${B}PASSES${X}  ${D}each runs across every repository before the next begins${X}
               the default branch and uv sync back to its lockfile
   ${G}4 merge${X}     wait for each pull request's checks; if all pass and no comment
               waits for an answer, squash-merge it and pull
-  Passes 1, 2 and 4 run ${C}UVUP_JOBS${X} repositories at once ${D}(default: one per CPU core;
+  ${G}5 Dependabot${X}  the same for each pull request Dependabot still has open, major
+              versions included; one that pass 4 made redundant is skipped
+  Passes 1, 2, 4 and 5 run ${C}UVUP_JOBS${X} repositories at once ${D}(default: one per CPU core;
   every pull request is watched at once)${X}. Pass 3 runs one at a time, as
   commit signing through 1Password fails when done in parallel.
   A repository not on its default branch, or with uncommitted work, is upgraded
@@ -68,7 +73,7 @@ ${B}PASSES${X}  ${D}each runs across every repository before the next begins${X}
 ${B}NEVER${X}
   ${R}✗${X} merges past a failed or pending check  ${D}nor bypasses a ruleset${X}
   ${R}✗${X} merges with a comment unanswered       ${D}or a review thread unresolved${X}
-  ${R}✗${X} merges Dependabot's pull requests      ${D}they are reported only${X}
+  ${R}✗${X} merges a Dependabot branch holding anybody else's commits
   ${R}✗${X} pushes a lockfile whose tests failed
   ${R}✗${X} commits anything but uv.lock
   ${R}✗${X} touches a published mirror             ${D}a folder X beside X-private, made by a publish script${X}
@@ -115,13 +120,13 @@ is_mirror() { [[ -d "$(dirname "$1")/$(basename "$1")-private" ]]; }
 have_gh=0
 command -v gh >/dev/null 2>&1 && have_gh=1
 
-# Open Dependabot pull requests into a repository's current branch, as
-# "number<TAB>branch<TAB>url<TAB>title" lines. Prints nothing without gh or
-# outside a repository.
+# Open Dependabot pull requests into a branch of a repository (by default the
+# current one), as "number<TAB>branch<TAB>url<TAB>title" lines. Prints nothing
+# without gh or outside a repository; fails if GitHub cannot be read.
 dependabot_prs() {
     (( have_gh )) || return 0
-    local branch
-    branch="$(git -C "$1" branch --show-current 2>/dev/null)"
+    local branch="${2:-}"
+    [[ -n "$branch" ]] || branch="$(git -C "$1" branch --show-current 2>/dev/null)"
     [[ -n "$branch" ]] || return 0
     (cd "$1" && gh pr list --base "$branch" --author 'app/dependabot' --state open \
         --json number,headRefName,url,title \
@@ -158,8 +163,9 @@ lock_changes() {
 version_ge() { [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" == "$1" ]]; }
 
 # Feedback on a pull request still waiting for an answer, as one line ("" if
-# none): comments from anyone else since the last commit or reply of yours,
-# unresolved review threads, and requests for changes.
+# none): comments from anyone else since the last commit or reply of yours
+# (Dependabot's own remarks aside), unresolved review threads, and requests
+# for changes. Fails if GitHub cannot be read.
 ME=""
 # The $ names below belong to GraphQL and jq, not to the shell.
 # shellcheck disable=SC2016
@@ -176,7 +182,7 @@ pr_feedback() {
         .data.repository.pullRequest as $p
         | ([$p.commits.nodes[].commit.committedDate]
            + [$p.comments.nodes[] | select(.author.login == "'"$ME"'") | .createdAt] | max) as $since
-        | [$p.comments.nodes[] | select(.author.login != "'"$ME"'" and .createdAt > $since)
+        | [$p.comments.nodes[] | select(.author.login != "'"$ME"'" and .author.login != "dependabot" and .createdAt > $since)
            | .author.login // "ghost"] as $o
         | ([$p.reviewThreads.nodes[] | select(.isResolved | not)] | length) as $t
         | ([$p.latestReviews.nodes[] | select(.state == "CHANGES_REQUESTED")] | length) as $c
@@ -359,7 +365,7 @@ if (( status_only )); then
                 bumps="$(grep -vxF -f <(printf '%s\n' "$main_lock") <(lock_versions "$repo" "origin/$head" "$rel"))"
                 why=""
                 if [[ -z "$bumps" ]]; then
-                    why="not a uv.lock change: review it on GitHub"
+                    why="not a uv.lock change: merged separately, if its checks pass"
                 else
                     while read -r pkg ver; do
                         want="$(awk -v p="$pkg" '$1 == p { print $2 }' <<<"$targets"$'\n'"$main_lock" | head -1)"
@@ -439,7 +445,8 @@ if (( status_only )); then
     fi
     if (( attention )); then
         printf '%sSome projects need attention:%s run uvup-all.sh to upgrade, test and merge;\n' "$Y" "$X"
-        printf 'Dependabot pull requests marked "in uvup" close themselves once it merges.\n'
+        printf 'Dependabot pull requests marked "in uvup" close themselves once it merges;\n'
+        printf 'the others are merged in the same run if their checks pass.\n'
     fi
     (( attention || to_pull || stuck )) && exit 1
     printf '%sAll %d projects are up to date, in sync, committed, with no Dependabot PRs.%s\n' "$G" "${#projects[@]}" "$X"
@@ -475,12 +482,15 @@ resync() {
 
 work="$(mktemp -d -t uvup)"
 summary=() help=() merged=() opened=()
-failed=0 upgraded=0 current=0 prs=0 dpb=0
+failed=0 upgraded=0 current=0 prs=0 dpb=0 dpb_merged=0
+# Whether this run merges: Dependabot's pull requests are then dealt with in
+# pass 5, and otherwise only reported.
+merging=$(( do_merge && open_pr ))
 note() { summary+=("$1"); }
 # Something only a person can sort out: "name: headline", then detail lines.
 # Kept plain, tab-separated; laid out and coloured at the end.
 needs_help() { local IFS=$'\t'; help+=("$*"); failed=1; }
-# A heading for each of the four passes.
+# A heading for each of the five passes.
 # (The first follows the script's own opening blank line.)
 phase() { (( $1 > 1 )) && printf '\n'; printf '%s%s%s  %s%s\n' "$B$C" "$1" "$X$B" "$2" "$X"; }
 
@@ -665,7 +675,8 @@ show_upgrade() {
     else
         printf '%sup to date%s%s\n' "$D" "$X" "$aside"
     fi
-    # Dependabot pull requests are reported; they are never merged from here.
+    # Dependabot's pull requests: only reported here, unless pass 5 will run.
+    (( merging )) && return 0
     while IFS=$'\t' read -r num _ _ title; do
         [[ -n "$num" ]] && note "${Y}$name: Dependabot #$num open: $title${X}" && dpb=$((dpb + 1))
     done <<<"$dpbs"
@@ -877,9 +888,11 @@ wait_for_checks() {
 }
 
 # Squash-merge, retrying while the rulesets are still evaluating (a merge
-# straight after the checks can be refused). Sets merge_error.
+# straight after the checks can be refused). Given a commit, merges only if it
+# is still the head of the branch. Sets merge_error.
 merge_pr() {
     local dir="$1" url="$2" wait err=""
+    local only=(${3:+--match-head-commit "$3"})
     merge_error=""
     for wait in 0 $MERGE_WAITS; do
         if (( wait )); then
@@ -888,31 +901,40 @@ merge_pr() {
             sleep "$wait"
             clear_status
         fi
-        err="$(cd "$dir" && gh pr merge "$url" --squash --delete-branch 2>&1)" && return 0
+        err="$(cd "$dir" && gh pr merge "$url" --squash --delete-branch ${only[@]+"${only[@]}"} 2>&1)" && return 0
     done
     merge_error="$(grep -v '^\s*$' <<<"$err" | tail -1)"
     return 1
 }
 
-# One pull request, in the background: wait for its checks, look for comments
-# waiting for an answer, merge, pull. Leaves the outcome in a .vars file.
-merge_one() {
-    local unit="${opened[$1]%%$'\t'*}" url="${opened[$1]#*$'\t'}"
-    outcome="" said="" bad_checks="" merge_error="" progress_file="$work/merge_one.$1.progress"
-    wait_for_checks "$unit" "$url"
+# Wait for a pull request's checks, look for comments waiting for an answer,
+# and merge it (only at the given commit, if there is one). Sets outcome, and
+# said, bad_checks or merge_error to go with it.
+land_pr() {
+    outcome="" said="" bad_checks="" merge_error=""
+    wait_for_checks "$1" "$2"
     case $? in
-        0)  said="$(pr_feedback "$unit" "${url##*/}")"
-            if [[ -n "$said" ]]; then
+        0)  if ! said="$(pr_feedback "$1" "${2##*/}")"; then
+                outcome=unread
+            elif [[ -n "$said" ]]; then
                 outcome=feedback
-            elif merge_pr "$unit" "$url"; then
+            elif merge_pr "$1" "$2" "${3:-}"; then
                 outcome=merged
-                git -C "$unit" pull -q --ff-only && resync "$unit"
             else
                 outcome=refused
             fi ;;
         1)  outcome=failed ;;
         *)  outcome="timeout" ;;
     esac
+}
+
+# One uvup pull request, in the background: merge it if it may be, and pull.
+# Leaves the outcome in a .vars file.
+merge_one() {
+    local unit="${opened[$1]%%$'\t'*}" url="${opened[$1]#*$'\t'}"
+    progress_file="$work/merge_one.$1.progress"
+    land_pr "$unit" "$url"
+    [[ "$outcome" == merged ]] && git -C "$unit" pull -q --ff-only && resync "$unit"
     declare -p outcome said bad_checks merge_error >"$work/merge_one.$1.vars"
 }
 
@@ -929,6 +951,9 @@ show_merge() {
         feedback) printf '%s✗ comments to answer: %s%s\n' "$R" "$said" "$X"
                   needs_help "$name: the checks passed, but the pull request has $said" \
                       "answer or resolve them, then merge it or run uvup-all.sh again" "$url" ;;
+        unread)   printf '%s✗ could not read its comments, so not merged%s\n' "$R" "$X"
+                  needs_help "$name: the checks passed, but its comments could not be read" \
+                      "run uvup-all.sh again, or merge it by hand" "$url" ;;
         refused)  printf '%s✗ merge refused%s\n' "$R" "$X"
                   needs_help "$name: the checks passed, but GitHub refused the merge" \
                       "${merge_error:-no reason given}" "$url" ;;
@@ -955,6 +980,180 @@ if (( do_merge && ${#opened[@]} )); then
     run_parallel merge_one "${#opened[@]}" "Checks:" label_merge show_merge "${!opened[@]}"
 fi
 
+# --------------------------------------------- pass 5: Dependabot's leftovers
+# Whether a Dependabot branch brings nothing new: it changes only uv.lock
+# files, and the default branch already has every package it bumps at that
+# version or newer. Dependabot closes such a pull request itself.
+covered_by_default() {
+    local repo="$1" base="origin/$2" head="origin/$3" files file rel fork bumps have pkg ver
+    git -C "$repo" fetch -q origin "+refs/heads/$2:refs/remotes/$base" \
+        "+refs/heads/$3:refs/remotes/$head" 2>/dev/null || return 1
+    files="$(git -C "$repo" diff --name-only "$base...$head" 2>/dev/null)"
+    [[ -n "$files" ]] && ! grep -qvE '(^|/)uv\.lock$' <<<"$files" || return 1
+    fork="$(git -C "$repo" merge-base "$base" "$head")" || return 1
+    while IFS= read -r file; do
+        rel="${file%uv.lock}" rel="${rel%/}"
+        bumps="$(grep -vxF -f <(lock_versions "$repo" "$fork" "$rel"; echo) <(lock_versions "$repo" "$head" "$rel"))"
+        [[ -n "$bumps" ]] || return 1
+        while read -r pkg ver; do
+            have="$(lock_versions "$repo" "$base" "$rel" | awk -v p="$pkg" '$1 == p { print $2; exit }')"
+            [[ -n "$have" ]] && version_ge "$have" "$ver" || return 1
+        done <<<"$bumps"
+    done <<<"$files"
+}
+
+# Read a pull request's state, whether it conflicts, its head commit, and
+# whether every commit is Dependabot's. GitHub works out conflicts on demand,
+# so an UNKNOWN is asked again. Sets pr_state, pr_merge, pr_head and pr_pure;
+# fails if GitHub cannot be read.
+inspect_pr() {
+    local wait line=""
+    for wait in 0 $API_WAITS; do
+        (( wait )) && sleep "$wait"
+        line="$(cd "$1" && gh pr view "$2" --json state,mergeable,headRefOid,commits --jq '
+            "\(.state) \(.mergeable) \(.headRefOid) \(
+                [.commits[] | (.authors | length) > 0 and all(.authors[]; .login == "dependabot[bot]")]
+                | length > 0 and all)"' 2>/dev/null)" || line=""
+        read -r pr_state pr_merge pr_head pr_pure <<<"$line"
+        [[ -n "$line" && ( "$pr_merge" != UNKNOWN || "$pr_state" != OPEN ) ]] && return 0
+    done
+    [[ -n "$line" ]]
+}
+
+# One repository, in the background: each open Dependabot pull request in
+# turn, oldest first, as merging one can make the next conflict. Leaves a
+# "number<TAB>outcome<TAB>detail<TAB>url<TAB>title" row for each ("-" for no
+# detail), or fails if they could not be listed.
+dependabot_one() {
+    local unit="${units[$1]}" default="${st_default[$1]}" found="$work/dependabot_one.$1.rows"
+    local list="" wait listed=0 left="" num head url title detail was any=0
+    local pr_state pr_merge pr_head pr_pure
+    local outcome said bad_checks merge_error progress_file="$work/dependabot_one.$1.progress"
+    : >"$found"
+    for wait in 0 $API_WAITS; do
+        (( wait )) && sleep "$wait"
+        list="$(dependabot_prs "$unit" "$default" | sort -n)" && listed=1 && break
+    done
+    (( listed )) || return 1
+
+    # Reasons to leave the whole repository alone.
+    if (( st_skip[$1] )); then
+        left="published mirror: make this change in $(basename "$unit")-private"
+    elif (( ! st_pr_ok[$1] )); then
+        left="${st_no_pr[$1]}"
+    elif [[ "$(git -C "$unit" branch --show-current)" != "$default" ]]; then
+        left="the repository was left off $default"
+    elif [[ -n "$(git -C "$unit" status --porcelain)" ]]; then
+        left="uncommitted changes"
+    fi
+
+    while IFS=$'\t' read -r num head url title; do
+        [[ -n "$num" ]] || continue
+        detail="" outcome=""
+        printf '#%s' "$num" >"$progress_file"
+        if [[ -n "$left" ]]; then
+            outcome=left detail="$left"
+        elif ! inspect_pr "$unit" "$url"; then
+            outcome=unread
+        elif [[ "$pr_state" != OPEN ]]; then
+            outcome=closed
+        elif [[ "$pr_pure" != true ]]; then
+            outcome=foreign
+        elif covered_by_default "$unit" "$default" "$head"; then
+            outcome=covered
+        elif [[ "$pr_merge" == CONFLICTING ]]; then
+            outcome=conflict
+        else
+            was="$pr_head"
+            land_pr "$unit" "$url" "$was"
+            case $outcome in
+                merged)   any=1
+                          git -C "$unit" pull -q --ff-only || detail="pull failed" ;;
+                feedback) detail="$said" ;;
+                failed)   detail="$bad_checks" ;;
+                refused)  detail="$merge_error"
+                          # Dependabot rebasing it meanwhile is no fault.
+                          if inspect_pr "$unit" "$url"; then
+                              if [[ "$pr_state" != OPEN ]]; then outcome=closed
+                              elif [[ "$pr_head" != "$was" ]]; then outcome=moved
+                              elif [[ "$pr_merge" == CONFLICTING ]]; then outcome=conflict
+                              fi
+                          fi ;;
+            esac
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$num" "$outcome" "${detail:--}" "$url" "$title" >>"$found"
+    done <<<"$list"
+    (( any )) && resync "$unit"
+    return 0
+}
+
+# One repository's Dependabot pull requests, a line each, once all are done.
+show_dependabot() {
+    local i="$1" name shown="" num outcome detail url title pr c text
+    name="$(display "${units[$i]}")"
+    if [[ "$(cat "$work/dependabot_one.$i.rc" 2>/dev/null)" != 0 ]]; then
+        label_cell "$name"
+        printf '%s✗ could not list its pull requests%s\n' "$R" "$X"
+        needs_help "$name: could not list Dependabot's pull requests" "is gh signed in? run uvup-all.sh again"
+        return 0
+    fi
+    while IFS=$'\t' read -r num outcome detail url title; do
+        [[ "$detail" == - ]] && detail=""
+        pr="$name: Dependabot #$num" c="$R"
+        case $outcome in
+            merged)   c="$G" text="✓ merged"
+                      dpb_merged=$((dpb_merged + 1))
+                      if [[ -n "$detail" ]]; then
+                          c="$Y" text+=", but the pull failed"
+                          needs_help "$pr merged, but the pull failed" "git pull in ${units[$i]}"
+                      fi ;;
+            covered)  c="$D" text="already in uv.lock; Dependabot will close it" ;;
+            closed)   c="$D" text="closed already" ;;
+            conflict) c="$Y" text="conflicts; left for Dependabot to rebase" ;;
+            moved)    c="$Y" text="changed while waiting; left for the next run" ;;
+            left)     c="$Y" text="left alone, $detail" ;;
+            foreign)  text="✗ has commits that are not Dependabot's"
+                      needs_help "$pr has commits that are not Dependabot's" "review and merge it by hand" "$url" ;;
+            feedback) text="✗ comments to answer: $detail"
+                      needs_help "$pr has $detail" "answer or resolve them, then run uvup-all.sh again" "$url" ;;
+            failed)   text="✗ checks failed: $detail"
+                      needs_help "$pr checks failed: $detail" "$url" ;;
+            timeout)  text="✗ checks still pending after $((CHECK_TIMEOUT / 60)) minutes"
+                      needs_help "$pr checks were still pending after $((CHECK_TIMEOUT / 60)) minutes" "$url" ;;
+            refused)  text="✗ merge refused"
+                      needs_help "$pr passed its checks, but GitHub refused the merge" "${detail:-no reason given}" "$url" ;;
+            *)        text="✗ could not be read from GitHub, so not merged"
+                      needs_help "$pr could not be read from GitHub" "run uvup-all.sh again" "$url" ;;
+        esac
+        case $outcome in merged|closed) ;; *) dpb=$((dpb + 1)) ;; esac
+        label_cell "$([[ -n "$shown" ]] || printf '%s' "$name")"
+        printf '%s#%-4s%s %s%s%s\n' "$C" "$num" "$X" "$c" "$text" "$X"
+        printf '  %*s        %s%s%s\n' "$nw" "" "$D" "$title" "$X"
+        shown=1
+    done <"$work/dependabot_one.$i.rows"
+    if [[ -z "$shown" ]]; then
+        label_cell "$name"
+        printf '%snone open%s\n' "$D" "$X"
+    fi
+}
+label_dependabot() {
+    printf '%s %s' "$(display "${units[$1]}")" "$(cat "$work/dependabot_one.$1.progress" 2>/dev/null || echo listing)"
+}
+
+if (( merging )); then
+    phase 5 "Merge Dependabot's pull requests"
+    [[ -n "$ME" ]] || ME="$(gh api user --jq .login 2>/dev/null)"
+    todo=()
+    for i in "${!units[@]}"; do
+        # No default branch means no GitHub repository; a mirror's is not
+        # looked up, as its pull requests are only listed.
+        [[ -n "${st_default[i]}" ]] || (( st_skip[i] )) || continue
+        todo+=("$i")
+    done
+    # Watched all at once, like pass 4.
+    (( ${#todo[@]} )) && run_parallel dependabot_one "${#todo[@]}" "Dependabot:" label_dependabot show_dependabot "${todo[@]}"
+fi
+
 # -------------------------------------------------------------------- summary
 # One line of totals, then anything noted along the way, then Needs help laid
 # out like the passes: the name in the same column, details under the text.
@@ -962,6 +1161,7 @@ tally() { local c="$1"; (( $2 )) || c="$D"; printf '%s%d%s %s' "$c" "$2" "$X" "$
 parts=("$(tally "$G" "$upgraded" "upgraded")" "$(tally "$D" "$current" "up to date")")
 (( open_pr )) && parts+=("$(tally "$C" "$prs" "pull request$([[ $prs == 1 ]] || echo s)")")
 (( do_merge )) && parts+=("$(tally "$G" "${#merged[@]}" "merged")")
+(( merging )) && parts+=("$(tally "$G" "$dpb_merged" "Dependabot merged")")
 (( have_gh )) && parts+=("$(tally "$Y" "$dpb" "Dependabot open")")
 (( ${#help[@]} )) && parts+=("$(tally "$R" "${#help[@]}" "need help")")
 printf '\n%sSummary%s  ' "$B" "$X"
@@ -985,11 +1185,18 @@ if (( ${#help[@]} )); then
 fi
 printf '\n'
 
-(( dpb )) && printf 'Review the Dependabot pull requests on GitHub; they are not merged from here.\n'
+if (( dpb && ! merging )); then
+    printf 'Dependabot pull requests are open: a run without --no-merge or --no-pr merges\n'
+    printf 'those whose checks pass.\n'
+fi
 if (( ${#help[@]} )); then
     printf 'Something above needs a person: ask for help with the items under Needs help.\n'
 elif (( do_merge && ${#merged[@]} )); then
     printf 'Everything upgraded is tested, merged and pulled.\n'
+elif (( merging && dpb_merged )); then
+    printf 'Dependabot'"'"'s green pull requests are merged and pulled; nothing else to do.\n'
+elif (( merging )); then
+    printf 'Nothing needed merging. Check with: uvup-all.sh --status\n'
 elif (( open_pr && prs )); then
     printf 'Merge each pull request once its checks pass, then pull. The venvs are back\n'
     printf 'on the default branch'"'"'s lockfile until then.\n'
