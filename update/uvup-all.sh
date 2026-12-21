@@ -69,6 +69,7 @@ ${B}PASSES${X}  ${D}each runs across every repository before the next begins${X}
   Passes 1, 2, 4 and 5 run ${C}UVUP_JOBS${X} repositories at once ${D}(default: one per CPU core;
   every pull request is watched at once)${X}. Passes 3 and 6 run one at a time, as
   commit signing through 1Password fails when done in parallel.
+  Only one run at a time: a second stops at once ${D}(--status always works)${X}.
   A repository not on its default branch, or with uncommitted work, is upgraded
   and tested, just not committed. One whose tests fail (or that has no tests/)
   gets ${C}${PR_BRANCH}${X} committed locally, never pushed, and is listed under ${R}Needs help${X};
@@ -110,6 +111,35 @@ fi
 if (( open_pr && ! status_only )) && ! command -v gh >/dev/null 2>&1; then
     printf '%sgh, the GitHub CLI, is missing: upgrading only, no pull requests.%s\n\n' "$Y" "$X"
     open_pr=0
+fi
+
+# One run at a time: two would switch branches and commit in the same folders.
+# The lock is a symbolic link naming the process that holds it, as making one
+# either works or fails in a single step. --status changes nothing, so it needs
+# no lock. One left by a run that was killed is taken over.
+lock="${UVUP_LOCK:-${XDG_CACHE_HOME:-$HOME/.cache}/uvup-all.lock}"
+lock_holder() { readlink "$lock" 2>/dev/null | sed 's/^pid-//'; }
+unlock() { [[ "$(lock_holder)" != "$$" ]] || rm "$lock"; }
+if (( ! status_only )); then
+    mkdir -p "$(dirname "$lock")"
+    holder=""
+    for _ in 1 2; do
+        ln -sn "pid-$$" "$lock" 2>/dev/null && break
+        holder="$(lock_holder)"
+        [[ -n "$holder" ]] || continue
+        [[ "$(ps -p "$holder" -o command= 2>/dev/null)" == *uvup* ]] && break
+        rm "$lock"
+    done
+    if [[ "$(lock_holder)" != "$$" ]]; then
+        printf '%suvup-all.sh is already running%s' "$Y" "$X" >&2
+        started="$(ps -p "${holder:-0}" -o etime= 2>/dev/null | tr -d ' ')"
+        [[ -n "$started" ]] && printf '  %sprocess %s, for %s so far%s' "$D" "$holder" "$started" "$X" >&2
+        printf '\nNothing was changed. Wait for it to finish, then run this again;\n' >&2
+        printf 'uvup-all.sh --status works meanwhile.\n' >&2
+        [[ -n "$started" ]] || printf 'If none is running, remove %s\n' "$lock" >&2
+        exit 1
+    fi
+    trap 'unlock; echo' EXIT
 fi
 
 projects=()
