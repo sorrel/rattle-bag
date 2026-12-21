@@ -43,7 +43,7 @@ ${B}USAGE${X}
 
 ${B}OPTIONS${X}
   ${C}(none)${X}       upgrade and test; open a pull request, merge it when green,
-               then merge Dependabot's green ones
+               then merge Dependabot's green ones and republish mirrors
   ${C}--no-merge${X}   as above, but stop once the pull requests are open
   ${C}--status${X}     report only: upgrades waiting (and whether the open pull request
                has them), venv, how far uvup got, comments to answer, whether
@@ -62,21 +62,27 @@ ${B}PASSES${X}  ${D}each runs across every repository before the next begins${X}
               waits for an answer, squash-merge it and pull
   ${G}5 Dependabot${X}  the same for each pull request Dependabot still has open, major
               versions included; one that pass 4 made redundant is skipped
+  ${G}6 mirrors${X}   where Dependabot has a pull request open on a published mirror
+              ${D}(a folder X beside X-private)${X}: make the same change in X-private
+              through a pull request, merge it when green, then run its
+              ${C}tools/publish.sh${X}, so that Dependabot closes its own
   Passes 1, 2, 4 and 5 run ${C}UVUP_JOBS${X} repositories at once ${D}(default: one per CPU core;
-  every pull request is watched at once)${X}. Pass 3 runs one at a time, as
+  every pull request is watched at once)${X}. Passes 3 and 6 run one at a time, as
   commit signing through 1Password fails when done in parallel.
   A repository not on its default branch, or with uncommitted work, is upgraded
   and tested, just not committed. One whose tests fail (or that has no tests/)
   gets ${C}${PR_BRANCH}${X} committed locally, never pushed, and is listed under ${R}Needs help${X};
-  so is any failed check or unanswered comment.
+  so is any failed check or unanswered comment, and any repository whose last
+  Dependabot job was cancelled ${D}(it would otherwise pass for having nothing open)${X}.
 
 ${B}NEVER${X}
   ${R}✗${X} merges past a failed or pending check  ${D}nor bypasses a ruleset${X}
   ${R}✗${X} merges with a comment unanswered       ${D}or a review thread unresolved${X}
   ${R}✗${X} merges a Dependabot branch holding anybody else's commits
   ${R}✗${X} pushes a lockfile whose tests failed
-  ${R}✗${X} commits anything but uv.lock
-  ${R}✗${X} touches a published mirror             ${D}a folder X beside X-private, made by a publish script${X}
+  ${R}✗${X} commits anything but uv.lock          ${D}and, in pass 6, GitHub workflow files${X}
+  ${R}✗${X} merges into a published mirror         ${D}only its publish script writes to it${X}
+  ${R}✗${X} publishes other work                   ${D}if more than uv.lock and workflows is waiting, it stops${X}
 
 ${B}NEEDS${X}  uv, git ${D}·${X} gh for pull requests
 EOT
@@ -114,7 +120,8 @@ done < <(find "$root" -name pyproject.toml -not -path '*/.venv*/*' -not -path '*
 repo_of() { git -C "$1" rev-parse --show-toplevel 2>/dev/null; }
 
 # A folder X beside a folder X-private is a published mirror of it: anything
-# changed there is overwritten by the next publish, so it is left alone.
+# changed there is overwritten by the next publish, so changes are made in
+# X-private and published (pass 6).
 is_mirror() { [[ -d "$(dirname "$1")/$(basename "$1")-private" ]]; }
 
 have_gh=0
@@ -132,6 +139,28 @@ dependabot_prs() {
         --json number,headRefName,url,title \
         --jq '.[] | "\(.number)\t\(.headRefName)\t\(.url)\t\(.title)"' 2>/dev/null)
 }
+
+# Whether Dependabot's newest finished update job in a repository was cancelled,
+# for then "no pull requests open" says nothing. Prints "waited" if it sat for a
+# day without a runner (GitHub's limit), "cancelled" if stopped sooner, then the
+# date; nothing if all is well or GitHub cannot be read.
+dependabot_stall() {
+    (( have_gh )) || return 0
+    (cd "$1" && gh api 'repos/{owner}/{repo}/actions/runs?event=dynamic&per_page=100' --jq '
+        [.workflow_runs[] | select((.path | endswith("/dependabot-updates")) and .status == "completed")][0]
+        | select(. != null and .conclusion == "cancelled")
+        | "\(if (.updated_at | fromdateiso8601) - (.created_at | fromdateiso8601) >= 86000
+              then "waited" else "cancelled" end)\t\(.created_at[:10])"' 2>/dev/null)
+}
+# What to do about it, given its first word.
+stall_advice() {
+    if [[ "$1" == waited ]]; then
+        printf 'no runner took it: on GitHub, Settings > Advanced Security > Runner type should be the standard one'
+    else
+        printf 'see the Dependabot runs on the Actions page of the repository on GitHub'
+    fi
+}
+stall_retry="then Insights > Dependency graph > Dependabot > Check for updates, to try it again"
 
 # "name version" for each package in the uv.lock of a project folder (relative
 # to its repository, "" for the top) at a git ref; nothing if there is none.
@@ -247,6 +276,7 @@ if (( status_only )); then
 
     # Details listed under the table, each "name<TAB>#n<TAB>what<TAB>detail".
     uncovered=() feedback=()
+    stalled=()
     attention=0 to_pull=0 stuck=0
     for dir in "${projects[@]}"; do
         name="$(display "$dir")"
@@ -255,7 +285,13 @@ if (( status_only )); then
 
         if is_mirror "${repo:-$dir}"; then
             cell "" "$width" "$name"; printf '  '
-            printf '%spublished mirror, skipped%s\n' "$D" "$X"
+            open="$(dependabot_prs "${repo:-$dir}" | cut -f1 | sed 's/^/#/' | paste -sd' ' -)"
+            if [[ -n "$open" ]]; then
+                printf '%spublished mirror%s  %sDependabot %s to carry over and publish%s\n' "$D" "$X" "$Y" "$open" "$X"
+                attention=1
+            else
+                printf '%spublished mirror, skipped%s\n' "$D" "$X"
+            fi
             continue
         fi
 
@@ -379,7 +415,11 @@ if (( status_only )); then
                     uncovered+=("$name"$'\t'"#$num"$'\t'"$title"$'\t'"$why"$'\n'"$url")
                 fi
             done < <(dependabot_prs "$repo")
-            if (( open == 0 )); then
+            stall="$(dependabot_stall "$repo")"
+            [[ -n "$stall" ]] && stalled+=("$name"$'\t\t'"last job cancelled, ${stall#*$'\t'}"$'\t'"$(stall_advice "${stall%%$'\t'*}")"$'\n'"$stall_retry")
+            if (( open == 0 )) && [[ -n "$stall" ]]; then
+                dpb_c=$R dpb_t="job cancelled"
+            elif (( open == 0 )); then
                 dpb_c=$G dpb_t="none open"
             elif (( separate == 0 )); then
                 dpb_c=$G dpb_t="$open open, in uvup"
@@ -424,7 +464,11 @@ if (( status_only )); then
         shift 2
         printf '\n%s%s%s\n' "$B" "$heading" "$X"
         for entry in "$@"; do
-            IFS=$'\t' read -r name num what rest <<<"${entry%%$'\n'*}"
+            # Split by hand: read would run an empty number into its neighbour.
+            rest="${entry%%$'\n'*}"
+            name="${rest%%$'\t'*}" rest="${rest#*$'\t'}"
+            num="${rest%%$'\t'*}" rest="${rest#*$'\t'}"
+            what="${rest%%$'\t'*}" rest="${rest#*$'\t'}"
             detail="${entry#*$'\n'}"; [[ "$detail" == "$entry" ]] && detail=""
             printf '  %-*s  %s%-5s%s %s\n' "$width" "$name" "$C" "$num" "$X" "$what"
             [[ -n "$rest" ]] && printf '  %-*s        %s%s%s\n' "$width" "" "$colour" "$rest" "$X"
@@ -434,6 +478,7 @@ if (( status_only )); then
     }
     (( ${#feedback[@]} )) && details "Comments to deal with" "$D" "${feedback[@]}"
     (( ${#uncovered[@]} )) && details "Dependabot pull requests uvup does not cover" "$Y" "${uncovered[@]}"
+    (( ${#stalled[@]} )) && details "Dependabot is not running" "$Y" "${stalled[@]}"
 
     printf '\n'
     if (( to_pull )); then
@@ -448,7 +493,10 @@ if (( status_only )); then
         printf 'Dependabot pull requests marked "in uvup" close themselves once it merges;\n'
         printf 'the others are merged in the same run if their checks pass.\n'
     fi
-    (( attention || to_pull || stuck )) && exit 1
+    if (( ${#stalled[@]} )); then
+        printf '%sDependabot is not running everywhere%s, so its updates are being missed.\n' "$R" "$X"
+    fi
+    (( attention || to_pull || stuck || ${#stalled[@]} )) && exit 1
     printf '%sAll %d projects are up to date, in sync, committed, with no Dependabot PRs.%s\n' "$G" "${#projects[@]}" "$X"
     exit 0
 fi
@@ -490,7 +538,7 @@ note() { summary+=("$1"); }
 # Something only a person can sort out: "name: headline", then detail lines.
 # Kept plain, tab-separated; laid out and coloured at the end.
 needs_help() { local IFS=$'\t'; help+=("$*"); failed=1; }
-# A heading for each of the five passes.
+# A heading for each of the six passes.
 # (The first follows the script's own opening blank line.)
 phase() { (( $1 > 1 )) && printf '\n'; printf '%s%s%s  %s%s\n' "$B$C" "$1" "$X$B" "$2" "$X"; }
 
@@ -984,8 +1032,11 @@ fi
 # Whether a Dependabot branch brings nothing new: it changes only uv.lock
 # files, and the default branch already has every package it bumps at that
 # version or newer. Dependabot closes such a pull request itself.
+# Given another repository, looks at what that one has checked out instead.
 covered_by_default() {
     local repo="$1" base="origin/$2" head="origin/$3" files file rel fork bumps have pkg ver
+    local where="${4:-$1}" at="origin/$2"
+    [[ -n "${4:-}" ]] && at=HEAD
     git -C "$repo" fetch -q origin "+refs/heads/$2:refs/remotes/$base" \
         "+refs/heads/$3:refs/remotes/$head" 2>/dev/null || return 1
     files="$(git -C "$repo" diff --name-only "$base...$head" 2>/dev/null)"
@@ -996,7 +1047,7 @@ covered_by_default() {
         bumps="$(grep -vxF -f <(lock_versions "$repo" "$fork" "$rel"; echo) <(lock_versions "$repo" "$head" "$rel"))"
         [[ -n "$bumps" ]] || return 1
         while read -r pkg ver; do
-            have="$(lock_versions "$repo" "$base" "$rel" | awk -v p="$pkg" '$1 == p { print $2; exit }')"
+            have="$(lock_versions "$where" "$at" "$rel" | awk -v p="$pkg" '$1 == p { print $2; exit }')"
             [[ -n "$have" ]] && version_ge "$have" "$ver" || return 1
         done <<<"$bumps"
     done <<<"$files"
@@ -1037,9 +1088,7 @@ dependabot_one() {
     (( listed )) || return 1
 
     # Reasons to leave the whole repository alone.
-    if (( st_skip[$1] )); then
-        left="published mirror: make this change in $(basename "$unit")-private"
-    elif (( ! st_pr_ok[$1] )); then
+    if (( ! st_pr_ok[$1] )); then
         left="${st_no_pr[$1]}"
     elif [[ "$(git -C "$unit" branch --show-current)" != "$default" ]]; then
         left="the repository was left off $default"
@@ -1084,12 +1133,13 @@ dependabot_one() {
         printf '%s\t%s\t%s\t%s\t%s\n' "$num" "$outcome" "${detail:--}" "$url" "$title" >>"$found"
     done <<<"$list"
     (( any )) && resync "$unit"
+    dependabot_stall "$unit" >"$work/dependabot_one.$1.stall"
     return 0
 }
 
 # One repository's Dependabot pull requests, a line each, once all are done.
 show_dependabot() {
-    local i="$1" name shown="" num outcome detail url title pr c text
+    local i="$1" name shown="" num outcome detail url title pr c text stall
     name="$(display "${units[$i]}")"
     if [[ "$(cat "$work/dependabot_one.$i.rc" 2>/dev/null)" != 0 ]]; then
         label_cell "$name"
@@ -1131,7 +1181,13 @@ show_dependabot() {
         printf '  %*s        %s%s%s\n' "$nw" "" "$D" "$title" "$X"
         shown=1
     done <"$work/dependabot_one.$i.rows"
-    if [[ -z "$shown" ]]; then
+    stall="$(cat "$work/dependabot_one.$i.stall" 2>/dev/null)"
+    if [[ -n "$stall" ]]; then
+        label_cell "$([[ -n "$shown" ]] || printf '%s' "$name")"
+        printf '%s✗ its last job was cancelled%s\n' "$R" "$X"
+        needs_help "$name: Dependabot's last job was cancelled, ${stall#*$'\t'}" \
+            "$(stall_advice "${stall%%$'\t'*}")" "$stall_retry"
+    elif [[ -z "$shown" ]]; then
         label_cell "$name"
         printf '%snone open%s\n' "$D" "$X"
     fi
@@ -1145,13 +1201,241 @@ if (( merging )); then
     [[ -n "$ME" ]] || ME="$(gh api user --jq .login 2>/dev/null)"
     todo=()
     for i in "${!units[@]}"; do
-        # No default branch means no GitHub repository; a mirror's is not
-        # looked up, as its pull requests are only listed.
-        [[ -n "${st_default[i]}" ]] || (( st_skip[i] )) || continue
+        # No default branch means no GitHub repository, or a mirror (pass 6).
+        [[ -n "${st_default[i]}" ]] || continue
         todo+=("$i")
     done
     # Watched all at once, like pass 4.
     (( ${#todo[@]} )) && run_parallel dependabot_one "${#todo[@]}" "Dependabot:" label_dependabot show_dependabot "${todo[@]}"
+fi
+
+# -------------------------------------------------- pass 6: published mirrors
+# Dependabot also watches the mirrors, but a merge there is undone by the next
+# publish. So each of its pull requests is carried over: the same change goes
+# into X-private through a pull request of its own, and then X is published.
+
+# The files a publish would change in the mirror, one a line (none if it is in
+# step). Fails if the publish script cannot say.
+to_publish() {
+    local log="$work/publish.status"
+    (cd "$1" && ./tools/publish.sh --status) >"$log" 2>&1 </dev/null || return 1
+    grep -q '^Already in step' "$log" && return 0
+    grep -q '^Out of step' "$log" || return 1
+    sed -nE 's/^ (.*[^ ]) +\| .*$/\1/p' "$log"
+}
+# Those that are not routine: anything but uv.lock and the GitHub workflows.
+not_routine() { grep -vE '^(.*/)?uv\.lock$|^\.github/workflows/[^/]+\.ya?ml$|^$'; }
+
+# Carry one of the mirror's pull requests into the private repository and merge
+# it there. Sets outcome (merged; present if the private repository has it
+# already; stale if it does not fit there; or as land_pr does), detail, and
+# carried, the private pull request.
+carry_pr() {
+    local mirror="$1" private="$2" default="$3" num="$4" head="$5" url="$6" title="$7"
+    local from files patch="$work/carry.$4.patch" branch="$PR_BRANCH-mirror-$4" body sha
+    local pr_state pr_merge pr_head pr_pure said bad_checks merge_error
+    outcome="" detail="" carried=""
+    inspect_pr "$mirror" "$url" || { outcome=unread; return; }
+    [[ "$pr_state" == OPEN ]] || { outcome=closed; return; }
+    [[ "$pr_pure" == true ]] || { outcome=foreign; return; }
+    from="$(git -C "$mirror" branch --show-current)"
+    git -C "$mirror" fetch -q origin "+refs/heads/$from:refs/remotes/origin/$from" \
+        "+refs/heads/$head:refs/remotes/origin/$head" 2>/dev/null || { outcome=unread; return; }
+    # Only the commit just inspected: the branch may have moved since.
+    [[ "$(git -C "$mirror" rev-parse "origin/$head")" == "$pr_head" ]] || { outcome=moved; return; }
+
+    files="$(git -C "$mirror" diff --name-only "origin/$from...$pr_head")"
+    [[ -n "$files" ]] || { outcome=unread; return; }
+    if [[ -n "$(not_routine <<<"$files")" ]]; then
+        outcome=other detail="$(not_routine <<<"$files" | paste -sd, - | sed 's/,/, /g')"
+        return
+    fi
+    # uv.lock is the upgrade pass's business: either it has these bumps or not.
+    if grep -qE '(^|/)uv\.lock$' <<<"$files"; then
+        if covered_by_default "$mirror" "$from" "$head" "$private"; then outcome=present; else outcome=lock; fi
+        return
+    fi
+
+    git -C "$mirror" diff --binary --full-index "origin/$from...$pr_head" >"$patch"
+    if git -C "$private" apply --check -R "$patch" 2>/dev/null; then outcome=present; return; fi
+    if ! git -C "$private" apply --check "$patch" 2>/dev/null; then outcome=stale; return; fi
+
+    status_line "$(display "$mirror") #$num: opening a pull request in $(basename "$private")"
+    git -C "$private" fetch -q --prune origin 2>/dev/null
+    if ! git -C "$private" switch -q -C "$branch" || ! git -C "$private" apply --index "$patch"; then
+        outcome=uncommitted detail="could not make the branch $branch"
+    elif ! git -C "$private" commit -q -m "$title" -m "Carried over from the published mirror: $url"; then
+        # Take back only what was just applied.
+        git -C "$private" apply -R --index "$patch"
+        outcome=uncommitted detail="the commit failed (is 1Password locked?)"
+    elif ! git -C "$private" push -q --force-with-lease -u origin "$branch"; then
+        outcome=uncommitted detail="the push failed; the commit is on the local branch $branch"
+    else
+        sha="$(git -C "$private" rev-parse HEAD)"
+        body="Carried over by uvup-all.sh from Dependabot's pull request on the published mirror: $url"
+        body+=$'\n\n'"It merges this once every check is green, then publishes the mirror."
+        carried="$(cd "$private" && gh pr list --base "$default" --head "$branch" --state open --json url --jq '.[0].url // empty')"
+        [[ -n "$carried" ]] || carried="$(cd "$private" && gh pr create --base "$default" --head "$branch" \
+                                              --title "$title" --body "$body")"
+        [[ -n "$carried" ]] || outcome=uncommitted detail="pushed $branch, but could not open the pull request"
+    fi
+    clear_status
+    if ! git -C "$private" switch -q "$default"; then
+        outcome=uncommitted detail="$(basename "$private") is left on the branch $branch"
+    fi
+    [[ -z "$outcome" ]] || return
+
+    land_pr "$private" "$carried" "$sha"
+    case $outcome in
+        merged)   git -C "$private" pull -q --ff-only || outcome=unpulled ;;
+        feedback) detail="$said" ;;
+        failed)   detail="$bad_checks" ;;
+        refused)  detail="$merge_error" ;;
+    esac
+}
+
+# One mirror: carry each pull request over, publish once, then a line for each.
+carry_mirror() {
+    local mirror="${units[$1]}" private name pname list="" wait listed=0 left="" i pi="" default=""
+    local waiting published="" line num head url title outcome detail carried pr c text shown=""
+    local rows=() results=()
+    private="$mirror-private" name="$(display "$mirror")" pname="$(basename "$private")"
+    status_line "$name: listing"
+    for wait in 0 $API_WAITS; do
+        (( wait )) && sleep "$wait"
+        list="$(dependabot_prs "$mirror" | sort -n)" && listed=1 && break
+    done
+    clear_status
+    if (( ! listed )); then
+        label_cell "$name"
+        printf '%s✗ could not list its pull requests%s\n' "$R" "$X"
+        needs_help "$name: could not list Dependabot's pull requests" "is gh signed in? run uvup-all.sh again"
+        return 0
+    fi
+    if [[ -z "$list" ]]; then
+        label_cell "$name"
+        printf '%snone open%s\n' "$D" "$X"
+        return 0
+    fi
+    while IFS= read -r line; do rows+=("$line"); done <<<"$list"
+
+    # Reasons to leave the mirror as it is.
+    for i in "${!units[@]}"; do [[ "${units[$i]}" == "$private" ]] && pi="$i"; done
+    [[ -n "$pi" ]] && default="${st_default[pi]}"
+    if [[ -z "$pi" ]]; then
+        left="$pname is not a uv project here"
+    elif (( ! st_pr_ok[pi] )); then
+        left="$pname: ${st_no_pr[pi]}"
+    elif [[ "$(git -C "$private" branch --show-current)" != "$default" ]]; then
+        left="$pname was left off $default"
+    elif [[ -n "$(git -C "$private" status --porcelain)" ]]; then
+        left="$pname has uncommitted changes"
+    elif [[ ! -x "$private/tools/publish.sh" ]]; then
+        left="$pname has no tools/publish.sh"
+    elif ! waiting="$(to_publish "$private")"; then
+        left="tools/publish.sh --status failed: $(grep -v '^\s*$' "$work/publish.status" | tail -1)"
+    elif [[ -n "$(not_routine <<<"$waiting")" ]]; then
+        left="$pname has other work not yet published: $(not_routine <<<"$waiting" | paste -sd, - | sed 's/,/, /g')"
+    fi
+    if [[ -n "$left" ]]; then
+        needs_help "$name: Dependabot's pull requests were not carried over" "$left" \
+            "once that is dealt with, run uvup-all.sh again"
+    fi
+
+    for line in "${rows[@]}"; do
+        IFS=$'\t' read -r num head url title <<<"$line"
+        if [[ -n "$left" ]]; then outcome=left detail="" carried=""
+        else carry_pr "$mirror" "$private" "$default" "$num" "$head" "$url" "$title"
+        fi
+        results+=("$num"$'\t'"$outcome"$'\t'"${detail:--}"$'\t'"${carried:--}"$'\t'"$url"$'\t'"$title")
+    done
+
+    # Publish once, whatever was merged just now or by an earlier pass. What
+    # is waiting is looked at again, as the pulls may have brought more.
+    if [[ -z "$left" ]]; then
+        if ! waiting="$(to_publish "$private")"; then
+            needs_help "$name: tools/publish.sh --status failed, so nothing was published" "run it in $private"
+        elif [[ -z "$waiting" ]]; then
+            published=already
+        elif [[ -n "$(not_routine <<<"$waiting")" ]]; then
+            needs_help "$name: not published, as $pname has other work waiting" \
+                "$(not_routine <<<"$waiting" | paste -sd, - | sed 's/,/, /g')" "if it may go out, run tools/publish.sh in $private"
+        else
+            status_line "$name: publishing"
+            if (cd "$private" && ./tools/publish.sh) >"$work/publish.log" 2>&1 </dev/null; then
+                published=now
+            else
+                needs_help "$name: publishing failed" "$(grep -v '^\s*$' "$work/publish.log" | tail -1)" \
+                    "run tools/publish.sh in $private"
+            fi
+            clear_status
+        fi
+    fi
+
+    for line in "${results[@]}"; do
+        IFS=$'\t' read -r num outcome detail carried url title <<<"$line"
+        [[ "$detail" == - ]] && detail=""
+        pr="$name: Dependabot #$num" c="$R"
+        case $outcome in
+            merged)   c="$G" text="✓ merged in $pname as #${carried##*/}"
+                      dpb_merged=$((dpb_merged + 1)) ;;
+            present)  c="$G" text="✓ already in $pname" ;;
+            stale)    c="$Y" text="does not fit $pname as it is"
+                      # A publish moves the mirror on, and Dependabot rebases.
+                      if [[ "$published" == now ]]; then
+                          text="$pname differs, and is published now; Dependabot will rebase or close it"
+                      else
+                          needs_help "$pr does not fit $pname" "make the change there by hand" "$url"
+                      fi ;;
+            closed)   c="$D" text="closed already" ;;
+            moved)    c="$Y" text="changed meanwhile; left for the next run" ;;
+            left)     c="$Y" text="left alone; see below" ;;
+            lock)     c="$Y" text="not in $pname's uv.lock yet; left for a later upgrade" ;;
+            other)    text="✗ changes more than workflows"
+                      needs_help "$pr changes files uvup-all.sh does not carry over" "$detail" "make the change in $pname by hand: $url" ;;
+            foreign)  text="✗ has commits that are not Dependabot's"
+                      needs_help "$pr has commits that are not Dependabot's" "review it by hand" "$url" ;;
+            unread)   text="✗ could not be read from GitHub"
+                      needs_help "$pr, or its copy in $pname, could not be read from GitHub" "run uvup-all.sh again" ;;
+            feedback) text="✗ comments to answer in $pname: $detail"
+                      needs_help "$pr: its copy in $pname has $detail" "answer or resolve them, then run uvup-all.sh again" "$carried" ;;
+            failed)   text="✗ checks failed in $pname: $detail"
+                      needs_help "$pr: checks failed on its copy in $pname: $detail" "$carried" ;;
+            timeout)  text="✗ checks still pending in $pname after $((CHECK_TIMEOUT / 60)) minutes"
+                      needs_help "$pr: checks were still pending on its copy in $pname" "run uvup-all.sh again" "$carried" ;;
+            refused)  text="✗ merge refused in $pname"
+                      needs_help "$pr: GitHub refused to merge its copy in $pname" "${detail:-no reason given}" "$carried" ;;
+            unpulled) c="$Y" text="✓ merged in $pname as #${carried##*/}, but the pull failed"
+                      dpb_merged=$((dpb_merged + 1))
+                      needs_help "$pr was merged in $pname, but the pull failed" "git pull in $private, then run uvup-all.sh again" ;;
+            *)        text="✗ not carried over"
+                      needs_help "$pr could not be carried over to $pname" "${detail:-the step stopped part way}" ;;
+        esac
+        case $outcome in
+            merged|present)
+                case $published in
+                    now)     text+=", published; Dependabot will close it" ;;
+                    already) text+=" and published; Dependabot will close it" ;;
+                    *)       c="$Y" text+=", but not published" ;;
+                esac ;;
+        esac
+        case $outcome in merged|unpulled|closed) ;; *) dpb=$((dpb + 1)) ;; esac
+        label_cell "$([[ -n "$shown" ]] || printf '%s' "$name")"
+        printf '%s#%-4s%s %s%s%s\n' "$C" "$num" "$X" "$c" "$text" "$X"
+        printf '  %*s        %s%s%s\n' "$nw" "" "$D" "$title" "$X"
+        shown=1
+    done
+    return 0
+}
+
+if (( merging )); then
+    mirrors=()
+    for i in "${!units[@]}"; do (( st_skip[i] )) && mirrors+=("$i"); done
+    if (( ${#mirrors[@]} )); then
+        phase 6 "Carry Dependabot's changes to published mirrors"
+        unset progress_file
+        for i in "${mirrors[@]}"; do carry_mirror "$i"; done
+    fi
 fi
 
 # -------------------------------------------------------------------- summary
