@@ -80,9 +80,10 @@ ${B}NEVER${X}
   ${R}✗${X} merges with a comment unanswered       ${D}or a review thread unresolved${X}
   ${R}✗${X} merges a Dependabot branch holding anybody else's commits
   ${R}✗${X} pushes a lockfile whose tests failed
-  ${R}✗${X} commits anything but uv.lock          ${D}and, in pass 6, GitHub workflow files${X}
+  ${R}✗${X} commits anything but uv.lock           ${D}and, in pass 6, GitHub workflow files${X}
   ${R}✗${X} merges into a published mirror         ${D}only its publish script writes to it${X}
-  ${R}✗${X} publishes other work                   ${D}if more than uv.lock and workflows is waiting, it stops${X}
+  ${R}✗${X} publishes other work                   ${D}if more than uv.lock and workflows is waiting, pass 6 stops;
+                                           a repository's own git hooks may still publish on a pull${X}
 
 ${B}NEEDS${X}  uv, git ${D}·${X} gh for pull requests
 EOT
@@ -494,7 +495,9 @@ if (( status_only )); then
         printf 'the others are merged in the same run if their checks pass.\n'
     fi
     if (( ${#stalled[@]} )); then
-        printf '%sDependabot is not running everywhere%s, so its updates are being missed.\n' "$R" "$X"
+        names=""
+        for entry in "${stalled[@]}"; do names+="${names:+, }${entry%%$'\t'*}"; done
+        printf '%sDependabot is not running in %s%s, so updates there are being missed.\n' "$R" "$names" "$X"
     fi
     (( attention || to_pull || stuck || ${#stalled[@]} )) && exit 1
     printf '%sAll %d projects are up to date, in sync, committed, with no Dependabot PRs.%s\n' "$G" "${#projects[@]}" "$X"
@@ -1345,7 +1348,10 @@ carry_mirror() {
     for line in "${rows[@]}"; do
         IFS=$'\t' read -r num head url title <<<"$line"
         if [[ -n "$left" ]]; then outcome=left detail="" carried=""
-        else carry_pr "$mirror" "$private" "$default" "$num" "$head" "$url" "$title"
+        else
+            # Git, gh and the repository's own hooks talk on stderr: kept in a
+            # log, and shown only if the change could not be carried over.
+            carry_pr "$mirror" "$private" "$default" "$num" "$head" "$url" "$title" 2>"$work/carry.$num.log"
         fi
         results+=("$num"$'\t'"$outcome"$'\t'"${detail:--}"$'\t'"${carried:--}"$'\t'"$url"$'\t'"$title")
     done
@@ -1407,9 +1413,9 @@ carry_mirror() {
                       needs_help "$pr: GitHub refused to merge its copy in $pname" "${detail:-no reason given}" "$carried" ;;
             unpulled) c="$Y" text="✓ merged in $pname as #${carried##*/}, but the pull failed"
                       dpb_merged=$((dpb_merged + 1))
-                      needs_help "$pr was merged in $pname, but the pull failed" "git pull in $private, then run uvup-all.sh again" ;;
+                      needs_help "$pr was merged in $pname, but the pull failed" "git pull in $private, then run uvup-all.sh again" "full log: $work/carry.$num.log" ;;
             *)        text="✗ not carried over"
-                      needs_help "$pr could not be carried over to $pname" "${detail:-the step stopped part way}" ;;
+                      needs_help "$pr could not be carried over to $pname" "${detail:-the step stopped part way}" "full log: $work/carry.$num.log" ;;
         esac
         case $outcome in
             merged|present)
