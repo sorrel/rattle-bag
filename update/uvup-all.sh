@@ -57,7 +57,8 @@ ${B}PASSES${X}  ${D}each runs across every repository before the next begins${X}
   ${G}2 test${X}      uv run pytest -q in each project whose lockfile changed: the quick
               tests (-m "not slow"), as CI runs them all before pass 4 merges;
               every test with --no-pr
-  ${G}3 commit${X}    uv.lock onto the branch ${C}${PR_BRANCH}${X}, rebuilt from the default branch;
+  ${G}3 commit${X}    raise each upgraded project's patch version; commit it and uv.lock
+              onto the branch ${C}${PR_BRANCH}${X}, rebuilt from the default branch;
               push, open a pull request (or update the open one), return to
               the default branch and uv sync back to its lockfile
   ${G}4 merge${X}     wait for each pull request's checks; if all pass and no comment
@@ -83,9 +84,9 @@ ${B}NEVER${X}
   ${R}✗${X} merges with a comment unanswered       ${D}or a review thread unresolved${X}
   ${R}✗${X} merges a Dependabot branch holding anybody else's commits
   ${R}✗${X} pushes a lockfile whose tests failed
-  ${R}✗${X} commits anything but uv.lock           ${D}and, in pass 6, GitHub workflow files${X}
+  ${R}✗${X} commits anything but uv.lock           ${D}and the version line of pyproject.toml; in pass 6, workflows${X}
   ${R}✗${X} merges into a published mirror         ${D}only its publish script writes to it${X}
-  ${R}✗${X} publishes other work                   ${D}if more than uv.lock and workflows is waiting, pass 6 stops;
+  ${R}✗${X} publishes other work                   ${D}if more than uv.lock, versions and workflows is waiting, pass 6 stops;
                                            a repository's own git hooks may still publish on a pull${X}
 
 ${B}NEEDS${X}  uv, git ${D}·${X} gh for pull requests
@@ -194,6 +195,21 @@ stall_advice() {
     fi
 }
 stall_retry="then Insights > Dependency graph > Dependabot > Check for updates, to try it again"
+
+# Raise the patch number of a project's own version (X.Y.Z in the [project]
+# table of pyproject.toml) and record it in uv.lock, which keeps every other
+# pin. Prints "old new"; nothing for a project without such a version.
+bump_patch() {
+    local file="$1/pyproject.toml" old new
+    old="$(awk '/^\[/ { p = ($0 == "[project]") }
+                p && /^version *= *"[0-9]+\.[0-9]+\.[0-9]+"/ { split($0, q, "\""); print q[2]; exit }' "$file")"
+    [[ -n "$old" ]] || return 0
+    new="${old%.*}.$((10#${old##*.} + 1))"
+    awk -v old="\"$old\"" -v new="\"$new\"" '/^\[/ { p = ($0 == "[project]") }
+        p && !done && /^version *=/ { done = sub(old, new) } { print }' "$file" >"$work/pyproject.toml" || return 1
+    cat "$work/pyproject.toml" >"$file" && (cd "$1" && uv lock -q) || return 1
+    printf '%s %s\n' "$old" "$new"
+}
 
 # "name version" for each package in the uv.lock of a project folder (relative
 # to its repository, "" for the top) at a git ref; nothing if there is none.
@@ -879,17 +895,40 @@ for i in "${!units[@]}"; do
     label_cell "$name"
 
     # Commit uv.lock on the pull-request branch, rebuilt from the default branch.
+    # Every upgrade raises the patch version, so that what is released next
+    # never shares a version with what was released last.
+    versions="" bumped=() unbumped=0
+    while IFS= read -r dir; do
+        [[ -n "$dir" ]] || continue
+        if ! bump="$(bump_patch "$dir")"; then
+            unbumped=1
+            bumped+=("$dir/pyproject.toml")
+            break
+        fi
+        [[ -n "$bump" ]] || continue
+        bumped+=("$dir/pyproject.toml")
+        versions+="$(display "$dir") version ${bump% *} → ${bump#* }"$'\n'
+    done <<<"${st_changed[i]}"
+    if (( unbumped )); then
+        printf '%s✗ could not raise the version%s\n' "$R" "$X"
+        git -C "$unit" checkout -q -- "${bumped[@]}"
+        needs_help "$name: could not raise the version" "uv.lock is left uncommitted on $default"
+        continue
+    fi
+
     msg="Upgrade uv.lock"
     (( st_tfail[i] )) && msg+=" (tests fail; not pushed)"
-    msg+=$'\n\n'"$(sed '/^$/d; s/^/    /' <<<"$changes")"
+    msg+=$'\n\n'"$(sed '/^$/d; s/^/    /' <<<"$changes"$'\n'"$versions")"
     git -C "$unit" fetch -q --prune origin 2>/dev/null
     if ! git -C "$unit" switch -q -C "$PR_BRANCH"; then
         printf '%s✗ could not make the branch%s\n' "$R" "$X"
         needs_help "$name: could not make the branch $PR_BRANCH" "uv.lock is left uncommitted on $default"
         continue
     fi
-    git -C "$unit" add -A -- '*uv.lock'
+    git -C "$unit" add -A -- '*uv.lock' ${bumped[@]+"${bumped[@]}"}
     if ! git -C "$unit" commit -q -m "$msg"; then
+        # Put the versions back: a changed pyproject.toml would stop the next run.
+        (( ${#bumped[@]} )) && git -C "$unit" restore --staged --worktree -- "${bumped[@]}"
         printf '%s✗ commit failed%s\n' "$R" "$X"
         needs_help "$name: the commit failed (is 1Password locked?)" "uv.lock is left staged on $PR_BRANCH"
         continue
@@ -912,7 +951,7 @@ for i in "${!units[@]}"; do
         continue
     fi
 
-    body="$(sed '/^$/d; s/^/- /' <<<"$changes")"
+    body="$(sed '/^$/d; s/^/- /' <<<"$changes"$'\n'"$versions")"
     body+=$'\n\n'"Opened by uvup-all.sh after the quick tests passed locally. It merges this once every check is green."
     existing="$(cd "$unit" && gh pr list --base "$default" --head "$PR_BRANCH" --state open --json url --jq '.[0].url')"
     if [[ -n "$existing" ]]; then
@@ -1273,8 +1312,17 @@ to_publish() {
     grep -q '^Out of step' "$log" || return 1
     sed -nE 's/^ (.*[^ ]) +\| .*$/\1/p' "$log"
 }
-# Those that are not routine: anything but uv.lock and the GitHub workflows.
-not_routine() { grep -vE '^(.*/)?uv\.lock$|^\.github/workflows/[^/]+\.ya?ml$|^$'; }
+# Those that are not routine: anything but uv.lock, the GitHub workflows, and a
+# pyproject.toml in which only the version differs from the mirror's.
+not_routine() {
+    local private="${1:-}" mirror="${2:-}" file
+    grep -vE '^(.*/)?uv\.lock$|^\.github/workflows/[^/]+\.ya?ml$|^$' | while IFS= read -r file; do
+        [[ "$file" == *pyproject.toml && -f "$mirror/$file" ]] \
+            && cmp -s <(grep -v '^version = ' "$private/$file") <(grep -v '^version = ' "$mirror/$file") \
+            && continue
+        printf '%s\n' "$file"
+    done
+}
 
 # Carry one of the mirror's pull requests into the private repository and merge
 # it there. Sets outcome (merged; present if the private repository has it
@@ -1384,8 +1432,8 @@ carry_mirror() {
         left="$pname has no tools/publish.sh"
     elif ! waiting="$(to_publish "$private")"; then
         left="tools/publish.sh --status failed: $(grep -v '^\s*$' "$work/publish.status" | tail -1)"
-    elif [[ -n "$(not_routine <<<"$waiting")" ]]; then
-        left="$pname has other work not yet published: $(not_routine <<<"$waiting" | paste -sd, - | sed 's/,/, /g')"
+    elif [[ -n "$(not_routine "$private" "$mirror" <<<"$waiting")" ]]; then
+        left="$pname has other work not yet published: $(not_routine "$private" "$mirror" <<<"$waiting" | paste -sd, - | sed 's/,/, /g')"
     fi
     if [[ -n "$left" ]]; then
         needs_help "$name: Dependabot's pull requests were not carried over" "$left" \
@@ -1410,9 +1458,9 @@ carry_mirror() {
             needs_help "$name: tools/publish.sh --status failed, so nothing was published" "run it in $private"
         elif [[ -z "$waiting" ]]; then
             published=already
-        elif [[ -n "$(not_routine <<<"$waiting")" ]]; then
+        elif [[ -n "$(not_routine "$private" "$mirror" <<<"$waiting")" ]]; then
             needs_help "$name: not published, as $pname has other work waiting" \
-                "$(not_routine <<<"$waiting" | paste -sd, - | sed 's/,/, /g')" "if it may go out, run tools/publish.sh in $private"
+                "$(not_routine "$private" "$mirror" <<<"$waiting" | paste -sd, - | sed 's/,/, /g')" "if it may go out, run tools/publish.sh in $private"
         else
             status_line "$name: publishing"
             if (cd "$private" && ./tools/publish.sh) >"$work/publish.log" 2>&1 </dev/null; then
