@@ -54,7 +54,9 @@ ${B}OPTIONS${X}
 ${B}PASSES${X}  ${D}each runs across every repository before the next begins${X}
   ${G}1 upgrade${X}   check it is on the default branch with nothing uncommitted, pull,
               then uv lock --upgrade and uv sync ${D}(with the flags in its tests.yml)${X}
-  ${G}2 test${X}      uv run pytest -q in each project whose lockfile changed
+  ${G}2 test${X}      uv run pytest -q in each project whose lockfile changed: the quick
+              tests (-m "not slow"), as CI runs them all before pass 4 merges;
+              every test with --no-pr
   ${G}3 commit${X}    uv.lock onto the branch ${C}${PR_BRANCH}${X}, rebuilt from the default branch;
               push, open a pull request (or update the open one), return to
               the default branch and uv sync back to its lockfile
@@ -270,14 +272,29 @@ sync() {
 }
 
 # Run a project's tests into a log: 0 passed, 1 failed, 2 there are no tests.
+# With a pull request to come, the tests marked slow are left to its CI, which
+# runs them all before anything is merged; otherwise nothing else would.
 run_tests() {
+    local tier=()
     [[ -d "$1/tests" ]] || return 2
+    (( open_pr )) && tier=(-m 'not slow')
     # A wide COLUMNS keeps pytest from cutting its one-line failure reasons short.
-    { sync "$1" -q && (cd "$1" && COLUMNS=160 PYTHONUNBUFFERED=1 uv run pytest -q); } >"$2" 2>&1 || return 1
+    { sync "$1" -q && (cd "$1" && COLUMNS=160 PYTHONUNBUFFERED=1 uv run pytest -q ${tier[@]+"${tier[@]}"}); } >"$2" 2>&1 || return 1
 }
 
-# The last line of pytest's report ("158 passed in 3.2s"), without its rule.
-pytest_result() { grep -v '^\s*$' "$1" | tail -1 | sed -E 's/^=+ *//; s/ *=+$//'; }
+# The last line of pytest's report, without its rule. A pass is set in columns,
+# the count and the time right-aligned, with anything else dim after them:
+# "  158 passed    3.20s  4 slow left to CI". Other lines are left as they are.
+pytest_result() {
+    local line others
+    line="$(grep -v '^\s*$' "$1" | tail -n 1 | sed -E 's/^=+ *//; s/ *=+$//')"
+    if [[ "$line" =~ ^([0-9]+)\ passed(,\ (.*))?\ in\ ([0-9.]+)s ]]; then
+        others="$(sed -E 's/([0-9]+) deselected/\1 slow left to CI/' <<<"${BASH_REMATCH[3]}")"
+        printf '%5d passed  %7.2fs%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[4]}" "${others:+  $D$others}"
+    else
+        printf '%s' "$line"
+    fi
+}
 
 # A status line that is rewritten in place on a terminal and absent otherwise.
 status_line() {
@@ -896,7 +913,7 @@ for i in "${!units[@]}"; do
     fi
 
     body="$(sed '/^$/d; s/^/- /' <<<"$changes")"
-    body+=$'\n\n'"Opened by uvup-all.sh after the tests passed locally. It merges this once every check is green."
+    body+=$'\n\n'"Opened by uvup-all.sh after the quick tests passed locally. It merges this once every check is green."
     existing="$(cd "$unit" && gh pr list --base "$default" --head "$PR_BRANCH" --state open --json url --jq '.[0].url')"
     if [[ -n "$existing" ]]; then
         (cd "$unit" && gh pr edit "$existing" --body "$body" >/dev/null \
