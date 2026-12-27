@@ -72,6 +72,8 @@ ${B}PASSES${X}  ${D}each runs across every repository before the next begins${X}
   Passes 1, 2, 4 and 5 run ${C}UVUP_JOBS${X} repositories at once ${D}(default: one per CPU core;
   every pull request is watched at once)${X}. Passes 3 and 6 run one at a time, as
   commit signing through 1Password fails when done in parallel.
+  The summary ends with every open security alert Dependabot has raised, and
+  whether a fixed version exists ${D}(one whose fix is already merged is left out)${X}.
   Only one run at a time: a second stops at once ${D}(--status always works)${X}.
   A repository not on its default branch, or with uncommitted work, is upgraded
   and tested, just not committed. One whose tests fail (or that has no tests/)
@@ -186,6 +188,34 @@ dependabot_stall() {
         | "\(if (.updated_at | fromdateiso8601) - (.created_at | fromdateiso8601) >= 86000
               then "waited" else "cancelled" end)\t\(.created_at[:10])"' 2>/dev/null)
 }
+
+# Open Dependabot security alerts on a repository, as "package<TAB>version
+# locked<TAB>severity<TAB>first fixed version, or -<TAB>url<TAB>summary" lines.
+# An alert closes a little after its fix is merged, so one whose fix is in the
+# uv.lock at HEAD already is left out. Nothing for a repository that is not on
+# GitHub; fails if the alerts cannot be read.
+security_alerts() {
+    local rows pkg severity fixed file url about have
+    (( have_gh )) || return 0
+    [[ "$(git -C "$1" remote get-url origin 2>/dev/null)" == *github.com[:/]* ]] || return 0
+    rows="$(cd "$1" && gh api --paginate 'repos/{owner}/{repo}/dependabot/alerts?state=open&per_page=100' --jq '
+        .[] | [.dependency.package.name,
+               (.security_advisory.severity | if . == "medium" then "moderate" else . end),
+               (.security_vulnerability.first_patched_version.identifier // "-"),
+               .dependency.manifest_path, .html_url, .security_advisory.summary] | @tsv' 2>/dev/null)" || return 1
+    while IFS=$'\t' read -r pkg severity fixed file url about; do
+        [[ -n "$pkg" ]] || continue
+        have=""
+        if [[ "$file" == *uv.lock ]]; then
+            file="${file%uv.lock}"
+            # The oldest, where a lockfile holds several versions.
+            have="$(lock_versions "$1" HEAD "${file%/}" | awk -v p="$pkg" '$1 == p { print $2 }' | sort -V | head -n 1)"
+            [[ -n "$have" && "$fixed" != - ]] && version_ge "$have" "$fixed" && continue
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$pkg" "${have:--}" "$severity" "$fixed" "$url" "$about"
+    done <<<"$rows"
+}
+
 # What to do about it, given its first word.
 stall_advice() {
     if [[ "$1" == waited ]]; then
@@ -595,7 +625,7 @@ resync() {
 }
 
 work="$(mktemp -d -t uvup)"
-summary=() help=() merged=() opened=()
+summary=() help=() merged=() opened=() uncommitted=()
 failed=0 upgraded=0 current=0 prs=0 dpb=0 dpb_merged=0
 # Whether this run merges: Dependabot's pull requests are then dealt with in
 # pass 5, and otherwise only reported.
@@ -883,7 +913,7 @@ for i in "${!units[@]}"; do
     default="${st_default[i]}" changes="${st_changes[i]}"
 
     if (( ! st_pr_ok[i] )); then
-        [[ -n "$changes" ]] && note "${Y}$name: not committed, ${st_no_pr[i]}${X}"
+        [[ -n "$changes" ]] && note "${Y}$name: not committed, ${st_no_pr[i]}${X}" && uncommitted+=("$name")
         continue
     fi
     if (( st_ufail[i] )); then
@@ -945,8 +975,10 @@ for i in "${!units[@]}"; do
         continue
     fi
 
-    if ! git -C "$unit" push -q --force-with-lease -u origin "$PR_BRANCH"; then
+    # GitHub talks on stderr even when all is well: shown only on a failure.
+    if ! git -C "$unit" push -q --force-with-lease -u origin "$PR_BRANCH" 2>"$work/push.$i.log"; then
         printf '%s✗ push failed%s\n' "$R" "$X"
+        grep -vE '^(remote:)?[[:space:]]*$' "$work/push.$i.log" | tail -n 8 | sed "s/^/      ${D}/; s/\$/${X}/"
         needs_help "$name: the push failed" "the commit is on the local branch $PR_BRANCH"
         continue
     fi
@@ -1539,6 +1571,20 @@ if (( merging )); then
     fi
 fi
 
+# ------------------------------------------------------------ security alerts
+# Read last, so that what was merged above counts. Mirrors are included.
+alerts=0 alerts_unread=()
+alerts_one() { security_alerts "${units[$1]}" >"$work/alerts.$1"; }
+label_alerts() { display "${units[$1]}"; }
+show_alerts() {
+    if [[ "$(cat "$work/alerts_one.$1.rc" 2>/dev/null)" == 0 ]]; then
+        alerts=$((alerts + $(grep -c . "$work/alerts.$1")))
+    else
+        alerts_unread+=("$(display "${units[$1]}")")
+    fi
+}
+(( have_gh && ${#units[@]} )) && run_parallel alerts_one "$JOBS" "Security alerts:" label_alerts show_alerts "${!units[@]}"
+
 # -------------------------------------------------------------------- summary
 # One line of totals, then anything noted along the way, then Needs help laid
 # out like the passes: the name in the same column, details under the text.
@@ -1548,12 +1594,35 @@ parts=("$(tally "$G" "$upgraded" "upgraded")" "$(tally "$D" "$current" "up to da
 (( do_merge )) && parts+=("$(tally "$G" "${#merged[@]}" "merged")")
 (( merging )) && parts+=("$(tally "$G" "$dpb_merged" "Dependabot merged")")
 (( have_gh )) && parts+=("$(tally "$Y" "$dpb" "Dependabot open")")
+(( have_gh )) && parts+=("$(tally "$Y" "$alerts" "security alert$([[ $alerts == 1 ]] || echo s)")")
 (( ${#help[@]} )) && parts+=("$(tally "$R" "${#help[@]}" "need help")")
 printf '\n%sSummary%s  ' "$B" "$X"
 sep=""
 for part in "${parts[@]}"; do printf '%s%s' "$sep" "$part"; sep="  ${D}·${X}  "; done
 printf '\n'
 (( ${#summary[@]} )) && printf '  %s\n' "${summary[@]}"
+
+# An alert is no failure of this run, so it does not change the exit status.
+if (( alerts || ${#alerts_unread[@]} )); then
+    printf '\n%sSecurity alerts%s\n' "$B" "$X"
+    for i in "${!units[@]}"; do
+        shown=""
+        while IFS=$'\t' read -r pkg have severity fixed url about; do
+            [[ -n "$pkg" ]] || continue
+            [[ "$have" == - ]] && have=""
+            c="$Y"; [[ "$severity" == high || "$severity" == critical ]] && c="$R"
+            if [[ "$fixed" == - ]]; then text="no fixed version yet"; else text="fixed in $fixed"; fi
+            label_cell "$([[ -n "$shown" ]] || display "${units[$i]}")"
+            printf '%s  %s%s%s  %s\n' "$pkg${have:+ $have}" "$c" "$severity" "$X" "$text"
+            printf '  %*s    %s%s%s\n' "$nw" "" "$D" "$about" "$X" "$nw" "" "$D" "$url" "$X"
+            shown=1
+        done <"$work/alerts.$i"
+    done
+    for name in ${alerts_unread[@]+"${alerts_unread[@]}"}; do
+        label_cell "$name"
+        printf '%scould not be read from GitHub%s\n' "$Y" "$X"
+    done
+fi
 
 if (( ${#help[@]} )); then
     printf '\n%s%sNeeds help%s\n' "$B" "$R" "$X"
@@ -1577,9 +1646,15 @@ fi
 if (( ${#help[@]} )); then
     printf 'Something above needs a person: ask for help with the items under Needs help.\n'
 elif (( do_merge && ${#merged[@]} )); then
-    printf 'Everything upgraded is tested, merged and pulled.\n'
+    if (( ${#uncommitted[@]} )); then
+        printf 'Everything else upgraded is tested, merged and pulled.\n'
+    else
+        printf 'Everything upgraded is tested, merged and pulled.\n'
+    fi
 elif (( merging && dpb_merged )); then
     printf 'Dependabot'"'"'s green pull requests are merged and pulled; nothing else to do.\n'
+elif (( merging && ${#uncommitted[@]} )); then
+    printf 'Nothing was merged.\n'
 elif (( merging )); then
     printf 'Nothing needed merging. Check with: uvup-all.sh --status\n'
 elif (( open_pr && prs )); then
@@ -1590,6 +1665,11 @@ elif (( open_pr )); then
 else
     printf 'Nothing is committed. Next: run uvup-all.sh again without --no-pr, or\n'
     printf 'commit and push uv.lock yourself. Check with: uvup-all.sh --status\n'
+fi
+if (( ${#uncommitted[@]} )); then
+    printf '%sUpgraded but not committed: %s.%s Finish the work there and return to\n' \
+        "$Y" "$(printf '%s\n' "${uncommitted[@]}" | paste -sd, - | sed 's/,/, /g')" "$X"
+    printf 'the default branch, then run uvup-all.sh again.\n'
 fi
 exit "$failed"
 }
