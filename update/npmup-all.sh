@@ -153,6 +153,8 @@ packages_in() {
 # lack those lines: then "from X to Y" in the title decides, or it is "unknown".
 dependabot_prs() {
     (( have_gh )) || return 0
+    # $m and $jump are jq variables, not the shell's.
+    # shellcheck disable=SC2016
     (cd "$1" && gh pr list --base "$2" --author 'app/dependabot' --state open \
         --json number,title,commits --jq '.[]
             | ([.commits[].messageBody] | join("\n")) as $m
