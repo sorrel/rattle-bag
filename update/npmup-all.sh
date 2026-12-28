@@ -27,7 +27,8 @@ ${B}OPTIONS${X}
 
 ${B}STEPS${X}  ${D}for each git repository holding a package.json${X}
   ${G}1 skip${X}      if on the default branch, or with uncommitted work
-  ${G}2 merge${X}     open Dependabot PRs into this branch whose checks passed
+  ${G}2 merge${X}     open Dependabot PRs into this branch whose checks passed;
+              major versions are left open and listed
   ${G}3 build${X}     once, keeping dist/ to compare against
   ${G}4 upgrade${X}   to the newest minor/patch, then npm update for the rest
   ${G}5 verify${X}    build, plus "npm run check" if there is one
@@ -146,10 +147,23 @@ packages_in() {
     find "$1" -maxdepth 3 -name package.json -not -path '*/node_modules/*' -exec dirname {} \; | sort
 }
 
-dependabot_prs() {  # repo branch -> "number<TAB>title" lines
+# dependabot_prs REPO BRANCH: "number<TAB>jump<TAB>title" lines. The jump comes
+# from the update-type lines in Dependabot's own commit message: "major" if any
+# package makes a major jump, "minor" if none does. Security pull requests often
+# lack those lines: then "from X to Y" in the title decides, or it is "unknown".
+dependabot_prs() {
     (( have_gh )) || return 0
+    # $m and $jump are jq variables, not the shell's.
+    # shellcheck disable=SC2016
     (cd "$1" && gh pr list --base "$2" --author 'app/dependabot' --state open \
-        --json number,title --jq '.[] | "\(.number)\t\(.title)"')
+        --json number,title,commits --jq '.[]
+            | ([.commits[].messageBody] | join("\n")) as $m
+            | (if ($m | test("update-type: version-update:semver-major")) then "major"
+               elif ($m | test("update-type: version-update:semver-(minor|patch)")) then "minor"
+               else (.title | capture("from v?(?<a>[0-9]+)[^ ]* to v?(?<b>[0-9]+)") // null)
+                   | if . == null then "unknown" elif .a == .b then "minor" else "major" end
+               end) as $jump
+            | "\(.number)\t\($jump)\t\(.title)"')
 }
 
 # ---------------------------------------------------------------- status mode
@@ -292,8 +306,15 @@ for repo in "${repos[@]}"; do
         else
             say "$(grep -c . <<<"$prs") open"
         fi
-        while IFS=$'\t' read -r num title; do
+        while IFS=$'\t' read -r num jump title; do
             [[ -z "$num" ]] && continue
+            if [[ "$jump" == major ]]; then
+                note "${Y}$name: Dependabot #$num left open, major version: $title${X}"
+                continue
+            elif [[ "$jump" != minor ]]; then
+                note "${Y}$name: Dependabot #$num left open, could not tell if it is a major version: $title${X}"
+                continue
+            fi
             if step "#$num checks: $title" "$rlog-gh.log" indir "$repo" gh pr checks "$num"; then
                 if step "Merging #$num into $branch" "$rlog-gh.log" indir "$repo" gh pr merge "$num" --squash --delete-branch; then
                     merged=$((merged + 1))
